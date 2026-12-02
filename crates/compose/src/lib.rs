@@ -2727,8 +2727,13 @@ fn place_paragraph_lines(shared: PlacementShared<'_, '_>, paragraph: ParagraphLi
             cur.last_descent = desc;
             cur.pending = 0.0;
             cur.grid_next = grid_end.map(|end| (baseline, end));
-            hyphen_at =
-                e.checked_sub(1).filter(|&i| b.hyphen && hyph_after.get(i) == Some(&true)).and_then(|i| glyphs.get(i)).map(|g| g.byte + g.len);
+            // The end of the cluster that owns the break glyph (a glyph without bytes of its own is
+            // part of the cluster before it), which is what `suppress_hyphens` compares against.
+            hyphen_at = e
+                .checked_sub(1)
+                .filter(|&i| b.hyphen && hyph_after.get(i) == Some(&true))
+                .and_then(|i| glyphs.get(..=i)?.iter().rev().find(|g| g.len > 0))
+                .map(|g| g.byte + g.len);
             line_no += 1;
             // An Indent to Here character in this line moves the start of the lines after it:
             // break them again with that indent (it holds into the next columns too).
@@ -4139,6 +4144,7 @@ fn apply_desired_spacing(glyphs: &mut [Glyph], pp: &ParaProps) {
             g.adv += g.space * (ws - 1.0);
         } else if !g.is_space() && g.adv > 0.0 {
             g.adv = g.adv * gs + ls * g.space;
+            g.track *= gs;
             g.sx *= gs;
             g.dx *= gs;
         }
@@ -5336,7 +5342,12 @@ fn layout_line(
             g.shift += cjk_alignment_shift(g, &reference);
         }
     }
-    if hyphen && let Some(g) = line.last() {
+    // No hyphen after a word of an Indian script (its last letter before any soft hyphens).
+    let marked = line.iter().rev().find(|g| g.ch != shape::SOFT_HYPHEN).is_none_or(|g| !shape::breaks_without_hyphen(g));
+    if hyphen
+        && marked
+        && let Some(g) = line.last()
+    {
         let h = shape::hyphen_after(g);
         line.push(h);
     }
@@ -5447,9 +5458,12 @@ fn layout_line(
     let mut x = x0 + offset;
     let bidi = bidi_info.has_rtl();
     let mut pens = Vec::with_capacity(if bidi { line.len() } else { 0 });
+    // The tracking each placed advance carries, scaled with it.
+    let mut tracks = Vec::with_capacity(if bidi { line.len() } else { 0 });
     for (i, g) in line.iter().enumerate() {
         if bidi {
             pens.push(x);
+            tracks.push(g.track * scale[i]);
         }
         let mut p = place(g, x);
         if scale[i] != 1.0 {
@@ -5472,7 +5486,7 @@ fn layout_line(
     }
     if bidi {
         pens.push(x);
-        reorder_visual(&line, &mut out, &pens, x0 + offset, bidi_info);
+        reorder_visual(&line, &mut out, &pens, &tracks, x0 + offset, bidi_info);
     }
     for (i, leader) in &leaders {
         if let Some((g, p)) = line.get(*i).zip(out.get(*i)) {
@@ -5498,13 +5512,45 @@ fn joins_prev(c: char) -> bool {
             | 0x06C0 | 0x06C3..=0x06CB | 0x06CD | 0x06CF | 0x06D2 | 0x06D3)
 }
 
-/// Where kashidas go on a line: one join per word, after a seen or sad when there is one, else the
-/// word's last join (indices of the glyph before the join).
+/// Arabic combining marks, which sit on a letter and never take part in a join.
+fn is_arabic_mark(c: char) -> bool {
+    matches!(c as u32, 0x064B..=0x065F | 0x0670)
+}
+
+/// Letters whose initial and medial forms are a tooth (ب ت ث ن ي ئ).
+fn is_tooth(c: char) -> bool {
+    matches!(c as u32, 0x0626 | 0x0628 | 0x062A | 0x062B | 0x0646 | 0x064A)
+}
+
+/// How well Arabic typography takes a kashida at the join of `g` and `n`, from 0 (best) to 4, or
+/// `None` where one must not go. `prev` is the letter before `g` and `next` the one after `n`.
+fn kashida_rank(prev: Option<char>, g: char, n: char, next: Option<char>) -> Option<u8> {
+    let medial = prev.is_some_and(joins_next);
+    let last = !(joins_next(n) && next.is_some_and(joins_prev));
+    let forbidden = n == '\u{0648}'
+        || (last && matches!(n as u32, 0x0649 | 0x064A | 0x0646))
+        || (is_tooth(g) && matches!(n as u32, 0x0631 | 0x0632 | 0x0635 | 0x0636 | 0x0639 | 0x063A | 0x0641 | 0x0642))
+        || g == '\u{0643}'
+        || (g == '\u{0644}' && (!medial || matches!(n as u32, 0x0644 | 0x062F)));
+    if forbidden {
+        return None;
+    }
+    Some(match n as u32 {
+        0x0629 | 0x0647 if last => 0,
+        0x0627 if last => 1,
+        0x0631 | 0x0632 => 2,
+        _ if !last && is_tooth(g) && is_tooth(n) => 3,
+        _ => 4,
+    })
+}
+
+/// Where kashidas go on a line: one join per word, the best by [`kashida_rank`] and the later in
+/// the word among equals (indices of the glyph before the join).
 fn kashida_points(line: &[Glyph]) -> Vec<usize> {
     let mut out = Vec::new();
-    let mut best: Option<(bool, usize)> = None;
+    let mut best: Option<(u8, usize)> = None;
     for (i, g) in line.iter().enumerate() {
-        if g.is_space() {
+        if g.is_space() || g.ch == '\t' || g.ch == story::RIGHT_INDENT_TAB {
             if let Some((_, k)) = best.take() {
                 out.push(k);
             }
@@ -5522,9 +5568,12 @@ fn kashida_points(line: &[Glyph]) -> Vec<usize> {
         if !joins_next(g.ch) || !joins_prev(n.ch) || (g.ch == '\u{0644}' && matches!(n.ch, '\u{0622}' | '\u{0623}' | '\u{0625}' | '\u{0627}')) {
             continue;
         }
-        let seen = matches!(g.ch as u32, 0x0633..=0x0636);
-        if best.is_none_or(|(s, _)| !s || seen) {
-            best = Some((seen, i));
+        let letter = |p: &&Glyph, cluster: &Glyph| p.byte != cluster.byte && !is_arabic_mark(p.ch);
+        let prev = line.get(..i).and_then(|l| l.iter().rev().find(|p| letter(p, g))).map(|p| p.ch);
+        let next = line.get(i + 2..).and_then(|l| l.iter().find(|p| letter(p, n))).map(|p| p.ch);
+        let Some(rank) = kashida_rank(prev, g.ch, n.ch, next) else { continue };
+        if best.is_none_or(|(r, _)| rank <= r) {
+            best = Some((rank, i));
         }
     }
     out.extend(best.map(|b| b.1));
@@ -5532,9 +5581,9 @@ fn kashida_points(line: &[Glyph]) -> Vec<usize> {
 }
 
 /// Bidi: put a laid-out line (glyphs in text order, `pens` their pen positions and then the end
-/// position) into visual order from `start`, cluster by cluster (Unicode Bidirectional
-/// Algorithm, rule L2).
-fn reorder_visual(line: &[Glyph], out: &mut [PlacedGlyph], pens: &[f64], start: f64, info: &unicode_bidi::BidiInfo<'_>) {
+/// position, `tracks` the tracking in their placed advances) into visual order from `start`,
+/// cluster by cluster (Unicode Bidirectional Algorithm, rule L2).
+fn reorder_visual(line: &[Glyph], out: &mut [PlacedGlyph], pens: &[f64], tracks: &[f64], start: f64, info: &unicode_bidi::BidiInfo<'_>) {
     use unicode_bidi::{BidiInfo, Level};
     // Clusters: runs of glyphs from the same source character.
     let mut units: Vec<std::ops::Range<usize>> = Vec::new();
@@ -5553,13 +5602,30 @@ fn reorder_visual(line: &[Glyph], out: &mut [PlacedGlyph], pens: &[f64], start: 
     let width = |u: &std::ops::Range<usize>| pens[u.end] - pens[u.start];
     let mut cur = start;
     let mut shifts = vec![0.0; line.len()];
+    // The glyph whose advance ends at `cur`: the last one of the cluster drawn there.
+    let mut left: Option<usize> = None;
     for &k in &order {
         let u = &units[k];
+        let rtl = levels[k].is_rtl();
+        // Tracking is space after the character in reading order (#2884): right-to-left, that
+        // is at its left. The space leaves the cluster's advance for the advance of whatever is
+        // drawn left of it (at the start of the line, nothing), so advances stay end to end.
+        let track: f64 = if rtl { u.clone().filter_map(|i| tracks.get(i)).sum() } else { 0.0 };
+        if track != 0.0 {
+            if let Some(o) = left.and_then(|l| out.get_mut(l)) {
+                o.adv += track;
+            }
+            for i in u.clone() {
+                out[i].adv -= tracks.get(i).copied().unwrap_or(0.0);
+            }
+            cur += track;
+        }
         for i in u.clone() {
             shifts[i] = cur - pens[u.start];
-            out[i].rtl = levels[k].is_rtl();
+            out[i].rtl = rtl;
         }
-        cur += width(u);
+        cur += width(u) - track;
+        left = u.end.checked_sub(1);
     }
     for (p, d) in out.iter_mut().zip(shifts) {
         p.x += d;
@@ -5851,6 +5917,7 @@ fn split_drop_cap(
     let k = if k.is_finite() && k > 0.0 { k.min(1000.0) } else { 1.0 };
     for g in dc.iter_mut().chain(after.iter_mut()) {
         g.adv *= k;
+        g.track *= k;
         g.dx *= k;
         g.dy *= k;
         g.sx *= k;
@@ -5901,10 +5968,22 @@ impl DropCap {
 /// The drop cap's glyphs set from `at` (right to left: mirrored, its first character on the right).
 fn place_drop_cap(dc: &DropCap, at: f64, rtl: bool) -> Vec<PlacedGlyph> {
     let mut x = at;
+    // Right to left, the edge the next letter ends at and the tracking of the letter before it in
+    // reading order: that space is at its left (#2884), so in the advance of the letter drawn there.
+    let mut right = at + dc.width;
+    let mut carried = 0.0;
     let mut out = Vec::with_capacity(dc.glyphs.len());
     for g in &dc.glyphs {
-        let pen = if rtl { at + at + dc.width - x - g.adv } else { x };
+        let (pen, adv) = if rtl {
+            let adv = g.adv - g.track + carried;
+            carried = g.track;
+            right -= adv;
+            (right, adv)
+        } else {
+            (x, g.adv)
+        };
         let mut p = place(g, pen);
+        p.adv = adv;
         p.y += dc.drop;
         p.rtl = rtl;
         out.push(p);
@@ -6031,13 +6110,18 @@ fn foreign_ranges(
         .collect()
 }
 
-/// Leave out the hyphenation points after the glyphs that end at story bytes `at`.
+/// Leave out the hyphenation points after the glyphs that end at story bytes `at`. A glyph
+/// without bytes of its own (len 0) is part of the cluster before it and ends where that does.
 fn suppress_hyphens(hy: &mut [bool], glyphs: &[Glyph], at: &[usize]) {
     if at.is_empty() {
         return;
     }
+    let mut end = 0;
     for (h, g) in hy.iter_mut().zip(glyphs) {
-        if *h && at.contains(&(g.byte + g.len)) {
+        if g.len > 0 || end == 0 {
+            end = g.byte + g.len;
+        }
+        if *h && at.contains(&end) {
             *h = false;
         }
     }
@@ -6125,7 +6209,7 @@ fn hyphenation_points(
         }
         // A discretionary hyphen in a word (or right before it) replaces automatic hyphenation.
         let discretionary = glyphs[i..j].iter().any(|g| g.ch == shape::SOFT_HYPHEN) || (i > 0 && glyphs[i - 1].ch == shape::SOFT_HYPHEN);
-        let (a, b) = (glyphs[i].byte, glyphs[j - 1].byte + glyphs[j - 1].len);
+        let (a, b) = (glyphs[i].byte, glyphs[i..j].iter().map(|g| g.byte + g.len).max().unwrap_or(glyphs[i].byte));
         if !discretionary && b > a && b <= text.len() && text.is_char_boundary(a) && text.is_char_boundary(b) {
             let word = &text[a..b];
             // The whitespace-delimited token the word sits in: a Latin run with a Korean particle
@@ -6161,13 +6245,17 @@ fn hyphenation_points(
                     }
                 };
                 if !pts.is_empty() {
-                    // char index p → byte → the first glyph whose cluster ends at that byte. Both
-                    // indexed once per word: looking each point up by scanning was quadratic in
-                    // a long word's length.
+                    // char index p → byte → the last glyph of the cluster that ends at that byte.
+                    // A cluster's first glyph owns its bytes and the glyphs after it (len 0) are
+                    // the rest of it: a Devanagari syllable such as वि is drawn as the ि sign
+                    // before the व, so the break goes after the last of them, not between them.
+                    // Both indexed once per word: looking each point up by scanning was quadratic
+                    // in a long word's length.
                     let char_bytes: Vec<usize> = word.char_indices().map(|(bi, _)| bi).collect();
                     let mut glyph_ending_at: HashMap<usize, usize> = HashMap::new();
                     for k in (i..j).filter(|&k| glyphs[k].len > 0) {
-                        glyph_ending_at.entry(glyphs[k].byte + glyphs[k].len).or_insert(k);
+                        let last = (k + 1..j).take_while(|&m| glyphs[m].len == 0).last().unwrap_or(k);
+                        glyph_ending_at.entry(glyphs[k].byte + glyphs[k].len).or_insert(last);
                     }
                     for &p in pts.iter() {
                         let byte = a + char_bytes.get(p).copied().unwrap_or(word.len());
