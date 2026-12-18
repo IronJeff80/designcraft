@@ -189,6 +189,154 @@ fn wrap_pushes_text_aside() {
     assert!(below.x0 < 1.0);
 }
 
+/// The x where the first line starts beside a 120 × 60 bounding box wrap object (offsets 6 on the
+/// right) whose stroke is `weight` wide, aligned `align`; None: no stroke.
+fn first_line_x_beside_stroked_wrap(stroke: Option<(f64, designcraft_doc::StrokeAlign)>) -> f64 {
+    let (mut d, sid, _) = doc_with(&[LOREM; 2].join(" "), Rect::new(0.0, 0.0, 300.0, 800.0), ParaAttrs::default());
+    let lid = d.default_layer();
+    let mut it = designcraft_doc::Item::new(
+        ItemId(d.alloc()),
+        lid,
+        designcraft_doc::Shape::Rectangle,
+        designcraft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 120.0, 60.0)),
+    );
+    it.wrap.mode = WrapMode::BoundingBox;
+    it.wrap.offsets = [0.0, 0.0, 6.0, 6.0];
+    it.stroke = match stroke {
+        Some((weight, align)) => designcraft_doc::Stroke { swatch: "Black".into(), weight, align, ..Default::default() },
+        None => designcraft_doc::Stroke { swatch: designcraft_color::swatch::NONE.into(), ..Default::default() },
+    };
+    d.insert_item(SpreadRef::Doc(0), it, None).unwrap();
+    compose_story(&d, sid, &ComposeOptions::default()).frames[0].lines[0].x0
+}
+
+#[test]
+fn wrap_offsets_are_measured_from_the_outer_edge_of_the_stroke() {
+    use designcraft_doc::StrokeAlign::{Center, Inside, Outside};
+    // As measured in InDesign 2026: a centred stroke adds half its weight to the offset, an outside
+    // stroke all of it, an inside stroke or none nothing.
+    assert!(near(first_line_x_beside_stroked_wrap(None), 126.0));
+    assert!(near(first_line_x_beside_stroked_wrap(Some((4.0, Center))), 128.0));
+    assert!(near(first_line_x_beside_stroked_wrap(Some((10.0, Center))), 131.0));
+    assert!(near(first_line_x_beside_stroked_wrap(Some((6.0, Outside))), 132.0));
+    assert!(near(first_line_x_beside_stroked_wrap(Some((6.0, Inside))), 126.0));
+}
+
+/// Where the first line starts beside the object `path` (a `shape`, drawn through `xf`, no
+/// offsets) with `stroke`.
+fn first_line_x_beside_stroked(
+    path: designcraft_geom::PathData,
+    shape: designcraft_doc::Shape,
+    stroke: designcraft_doc::Stroke,
+    xf: designcraft_geom::Affine,
+    mode: WrapMode,
+) -> f64 {
+    let (mut d, sid, _) = doc_with(&[LOREM; 2].join(" "), Rect::new(0.0, 0.0, 300.0, 800.0), ParaAttrs::default());
+    let lid = d.default_layer();
+    let mut it = designcraft_doc::Item::new(ItemId(d.alloc()), lid, shape, path);
+    it.xf = xf;
+    it.wrap.mode = mode;
+    it.wrap.side = WrapSide::RightSide;
+    it.wrap.offsets = [0.0; 4];
+    it.stroke = stroke;
+    d.insert_item(SpreadRef::Doc(0), it, None).unwrap();
+    compose_story(&d, sid, &ComposeOptions::default()).frames[0].lines[0].x0
+}
+
+#[test]
+fn an_arrowhead_does_not_push_wrapped_text_beyond_the_stroke() {
+    use designcraft_doc::{Arrowhead, Stroke};
+    let stroke = |end| Stroke { swatch: "Black".into(), weight: 2.0, end, ..Default::default() };
+    // A vertical line at x = 120, 60 pt long, as the text's right-hand neighbour is the line's one side.
+    let line = || designcraft_geom::shapes::line(designcraft_geom::Point::new(120.0, 0.0), designcraft_geom::Point::new(120.0, 60.0));
+    for mode in [WrapMode::BoundingBox, WrapMode::Contour] {
+        let beside =
+            |end| first_line_x_beside_stroked(line(), designcraft_doc::Shape::GraphicLine, stroke(end), designcraft_geom::Affine::IDENTITY, mode);
+        let (plain, arrowed) = (beside(Arrowhead::None), beside(Arrowhead::Triangle));
+        assert!(near(plain, arrowed), "{mode:?}: {plain} without an arrowhead, {arrowed} with one");
+    }
+}
+
+#[test]
+fn an_absurd_stroke_weight_does_not_drop_a_bounding_box_wrap() {
+    use designcraft_doc::{Stroke, StrokeAlign};
+    // An outside stroke of the largest weight drawn twice as large: its reach on the spread is
+    // beyond a number, and the wrap goes on without it, as a contour wrap does.
+    let stroke = Stroke { swatch: "Black".into(), weight: f64::MAX, align: StrokeAlign::Outside, ..Default::default() };
+    let xf = designcraft_geom::Affine::scale(2.0);
+    let rect = || designcraft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 60.0, 30.0));
+    let bbox = first_line_x_beside_stroked(rect(), designcraft_doc::Shape::Rectangle, stroke.clone(), xf, WrapMode::BoundingBox);
+    let contour = first_line_x_beside_stroked(rect(), designcraft_doc::Shape::Rectangle, stroke, xf, WrapMode::Contour);
+    assert!(near(bbox, 120.0), "bounding box: {bbox}");
+    assert!(near(contour, bbox), "contour {contour} against bounding box {bbox}");
+}
+
+/// Where the first line starts beside a wrap object (rectangle `path`, drawn through `xf`, with a
+/// 4 pt centred stroke and no offsets) in a text frame drawn through `frame_xf`, in the frame's own
+/// units.
+fn first_line_x_beside_transformed_wrap(path: Rect, xf: designcraft_geom::Affine, frame_xf: designcraft_geom::Affine, mode: WrapMode) -> f64 {
+    let (mut d, sid, fid) = doc_with(&[LOREM; 2].join(" "), Rect::new(0.0, 0.0, 300.0, 800.0), ParaAttrs::default());
+    d.item_mut(fid).unwrap().xf = frame_xf;
+    let lid = d.default_layer();
+    let mut it = designcraft_doc::Item::new(ItemId(d.alloc()), lid, designcraft_doc::Shape::Rectangle, designcraft_geom::shapes::rectangle(path));
+    it.xf = xf;
+    it.wrap.mode = mode;
+    it.wrap.offsets = [0.0; 4];
+    it.stroke = designcraft_doc::Stroke { swatch: "Black".into(), weight: 4.0, align: designcraft_doc::StrokeAlign::Center, ..Default::default() };
+    d.insert_item(SpreadRef::Doc(0), it, None).unwrap();
+    compose_story(&d, sid, &ComposeOptions::default()).frames[0].lines[0].x0
+}
+
+#[test]
+fn a_stroke_drawn_through_a_scaled_transform_reaches_as_far_as_it_is_drawn() {
+    use designcraft_geom::Affine;
+    let at = |path, xf| first_line_x_beside_transformed_wrap(path, xf, Affine::IDENTITY, WrapMode::BoundingBox);
+    // As in InDesign 2026: a rectangle whose own transform scales it by 2 strokes a 4 pt weight
+    // 8 pt wide (the PDF says `8 w`) and the text starts at the edge of that stroke.
+    assert!(near(at(Rect::new(0.0, 0.0, 120.0, 60.0), Affine::IDENTITY), 122.0));
+    assert!(near(at(Rect::new(0.0, 0.0, 60.0, 30.0), Affine::scale(2.0)), 124.0));
+    assert!(near(at(Rect::new(0.0, 0.0, 40.0, 20.0), Affine::scale(3.0)), 126.0));
+    // Scaled along x only: the stroke is as wide again on the sides that face x.
+    assert!(near(at(Rect::new(0.0, 0.0, 60.0, 60.0), Affine::scale_non_uniform(2.0, 1.0)), 124.0));
+    // Turned a quarter turn about the spread's origin and scaled by 2: the rectangle's right edge is
+    // then at 0 and the stroke reaches 4 beyond it, along x as along y.
+    assert!(near(at(Rect::new(0.0, 0.0, 60.0, 30.0), Affine::scale(2.0) * Affine::rotate(std::f64::consts::FRAC_PI_2)), 4.0));
+}
+
+#[test]
+fn contour_and_bounding_box_wraps_clear_a_stroke_the_same_in_a_scaled_frame() {
+    use designcraft_geom::Affine;
+    // The text frame is drawn at twice its size, so its own units are half the spread's: a 4 pt
+    // centred stroke reaches 2 pt on the spread and 1 in the frame, and both wraps must agree.
+    let rect = Rect::new(0.0, 0.0, 120.0, 60.0);
+    let bbox = first_line_x_beside_transformed_wrap(rect, Affine::IDENTITY, Affine::scale(2.0), WrapMode::BoundingBox);
+    let contour = first_line_x_beside_transformed_wrap(rect, Affine::IDENTITY, Affine::scale(2.0), WrapMode::Contour);
+    assert!(near(bbox, 61.0), "bounding box: {bbox}");
+    assert!(near(contour, bbox), "contour {contour} against bounding box {bbox}");
+}
+
+#[test]
+fn contour_and_bounding_box_wraps_clear_a_stroke_the_same_under_a_scale_of_one_axis() {
+    use designcraft_geom::Affine;
+    let wide = Affine::scale_non_uniform(2.0, 1.0);
+    // (object rectangle, its transform, the frame's transform, where the first line starts in the
+    // frame's units): a 4 pt centred stroke reaches 2 in the object's own units.
+    let cases = [
+        // Scaled along x: the transformed path ends at 120 and the stroke reaches 4 beyond it.
+        (Rect::new(0.0, 0.0, 60.0, 60.0), wide, Affine::IDENTITY, 124.0),
+        // A frame drawn twice as wide: the object's edge and the 2 pt of stroke are halved.
+        (Rect::new(0.0, 0.0, 120.0, 60.0), Affine::IDENTITY, wide, 61.0),
+        // Both: the object's own x scale is cancelled by the frame's, the stroke keeps its 2.
+        (Rect::new(0.0, 0.0, 60.0, 60.0), wide, wide, 62.0),
+    ];
+    for (i, (rect, xf, frame_xf, expected)) in cases.into_iter().enumerate() {
+        let bbox = first_line_x_beside_transformed_wrap(rect, xf, frame_xf, WrapMode::BoundingBox);
+        let contour = first_line_x_beside_transformed_wrap(rect, xf, frame_xf, WrapMode::Contour);
+        assert!(near(bbox, expected), "case {i} bounding box: {bbox}, expected {expected}");
+        assert!(near(contour, expected), "case {i} contour: {contour}, expected {expected}");
+    }
+}
+
 #[test]
 fn scaled_text_frame_keeps_a_contour_wrap_offset_in_page_units() {
     let first_line = |mode, wrap_width| {
@@ -1401,6 +1549,44 @@ fn an_image_contour_stops_at_its_frame() {
     assert!((low.x0 - 254.0).abs() < 0.5, "{}", low.x0);
 }
 
+/// An outline taken from the placed graphic is not along the frame's stroke: its wrap keeps the
+/// offset alone, however thick the frame's stroke is.
+#[test]
+fn a_graphic_contour_keeps_the_offset_alone_inside_a_thickly_stroked_frame() {
+    let (mut d, sid, _) = doc_with(&[LOREM; 2].join(" "), Rect::new(0.0, 0.0, 300.0, 800.0), ParaAttrs::default());
+    let lid = d.default_layer();
+    let mut it = designcraft_doc::Item::new(
+        ItemId(d.alloc()),
+        lid,
+        designcraft_doc::Shape::Rectangle,
+        designcraft_geom::shapes::rectangle(Rect::new(0.0, 50.0, 150.0, 150.0)),
+    );
+    it.content = designcraft_doc::Content::Graphic(designcraft_doc::Graphic {
+        layer_options: None,
+        asset: designcraft_doc::AssetId(d.alloc()),
+        size: (200.0, 200.0),
+        xf: designcraft_geom::Affine::IDENTITY,
+        clip: None,
+        auto_fit: designcraft_doc::Fitting::None,
+        fit_align: 4,
+        crop: [0.0; 4],
+        wrap: Default::default(),
+        fill: Default::default(),
+    });
+    it.stroke = designcraft_doc::Stroke { swatch: "Black".into(), weight: 10.0, align: designcraft_doc::StrokeAlign::Center, ..Default::default() };
+    it.wrap.mode = WrapMode::Contour;
+    it.wrap.side = WrapSide::RightSide;
+    it.wrap.contour = designcraft_doc::ContourType::BoundingBox;
+    it.wrap.offsets = [4.0; 4];
+    d.insert_item(SpreadRef::Doc(0), it, None).unwrap();
+    let cs = compose_story(&d, sid, &ComposeOptions::default());
+    let beside: Vec<&Line> = cs.frames[0].lines.iter().filter(|l| l.baseline - l.ascent > 54.0 && l.baseline < 146.0).collect();
+    assert!(beside.len() >= 3, "{} lines beside the frame", beside.len());
+    for l in beside {
+        assert!((l.x0 - 154.0).abs() < 0.5, "line at {} starts at {}", l.baseline, l.x0);
+    }
+}
+
 /// A clipping path (Detect Edges with a large inset) that overhangs its frame: a Same As
 /// Clipping wrap follows it only within the frame.
 #[test]
@@ -2038,6 +2224,63 @@ fn korean_text_and_addresses_are_not_hyphenated() {
         let upto = &english[..l.range.end.min(english.len())];
         let token = upto.rsplit(char::is_whitespace).next().unwrap_or("");
         assert!(!"library.example.kr".starts_with(token) || token.is_empty(), "a hyphen was invented inside the address: {token:?}");
+    }
+}
+
+/// Where each glyph of `text` sits when the whole string is shaped at once with `features`, in points:
+/// the pen position and the glyph's own offset.
+fn whole_string_positions_with(g: &PlacedGlyph, text: &str, features: &[designcraft_fonts::Feature]) -> Vec<f64> {
+    let shaped = designcraft_fonts::shape(g.face.get(), text, features, |c| c);
+    let mut x = 0.0;
+    shaped
+        .iter()
+        .map(|s| {
+            let at = x + f64::from(s.x_offset) * g.sx;
+            x += f64::from(s.x_advance) * g.sx;
+            at
+        })
+        .collect()
+}
+
+fn whole_string_positions(g: &PlacedGlyph, text: &str) -> Vec<f64> {
+    whole_string_positions_with(g, text, &[])
+}
+
+#[test]
+fn a_word_is_kerned_against_the_space_before_it() {
+    // The bundled serif kerns a space against T, V, W and Y (-20, -30, -30, -30 units): shaping
+    // word by word left out the pair of the space and the letter after it.
+    for text in ["ab T", "ab V", "ab W", "ab Y", "a Tab Vow Yes"] {
+        let (d, sid, _) = doc_with(text, Rect::new(0.0, 0.0, 400.0, 100.0), ParaAttrs::default());
+        let cs = compose_story(&d, sid, &ComposeOptions::default());
+        let line = &cs.frames[0].lines[0];
+        let glyphs: Vec<&PlacedGlyph> = line.glyphs.iter().filter(|g| g.len > 0).collect();
+        let expected = whole_string_positions(glyphs[0], text);
+        assert_eq!(glyphs.len(), expected.len(), "{text:?}");
+        for (g, e) in glyphs.iter().zip(&expected) {
+            assert!((g.x - e).abs() < 1e-6, "{text:?}: glyph at byte {} is at {} where the whole string puts it at {e}", g.byte, g.x);
+        }
+    }
+}
+
+#[test]
+fn space_kerning_does_not_count_a_features_own_advance_change_twice() {
+    // Inter's `cpsp` (capital spacing) widens a capital by 32 units and moves it by 16 without
+    // changing its glyph: the word shaped alone and the space and capital shaped as a pair both
+    // carry that, and the pair's kerning is what the pair adds to the glyphs shaped alone.
+    let text = "ab Tx Ay";
+    let cpsp = designcraft_fonts::feature("cpsp").unwrap();
+    let (mut d, sid, _) = doc_with(text, Rect::new(0.0, 0.0, 400.0, 100.0), ParaAttrs::default());
+    d.story_mut(sid).unwrap().format_chars(0..text.len(), |f| {
+        f.over.font_family = Some("Inter".into());
+        f.over.otf_features = Some(vec!["cpsp".into()]);
+    });
+    let cs = compose_story(&d, sid, &ComposeOptions::default());
+    let glyphs: Vec<&PlacedGlyph> = cs.frames[0].lines[0].glyphs.iter().filter(|g| g.len > 0).collect();
+    let expected = whole_string_positions_with(glyphs[0], text, &[cpsp]);
+    assert_eq!(glyphs.len(), expected.len());
+    for (g, e) in glyphs.iter().zip(&expected) {
+        assert!((g.x - e).abs() < 1e-6, "glyph at byte {} is at {} where the whole string puts it at {e}", g.byte, g.x);
     }
 }
 
@@ -2962,7 +3205,7 @@ fn table_starts_space_before_below_the_previous_baseline() {
 }
 
 /// As in InDesign, a table keeps its column widths: wider than the text column it runs past the
-/// frame's edge (and isn't overset); a narrow one keeps its widths too.
+/// frame's edge (and isn't overset); a narrow one keeps its widths too (#2171).
 #[test]
 fn table_columns_keep_their_widths_past_the_text_column() {
     let (d, sid, _) = table_doc(Rect::new(0.0, 0.0, 200.0, 1000.0), filled(2, 4, 0, 600.0));
@@ -5549,6 +5792,47 @@ fn only_english_text_gets_english_hyphenation() {
     assert!(in_language("Italian") > 0, "Italian hyphenates (hyph-it)");
 }
 
+#[test]
+fn a_foreign_paragraph_leaves_its_english_neighbours_hyphenated() {
+    let para = "internationalization internationalization internationalization";
+    let text = format!("{para}\n{para}\n{para}");
+    let (mut d, sid, _) = doc_with(&text, Rect::new(36.0, 36.0, 120.0, 700.0), ParaAttrs::default());
+    let second = para.len() + 1..2 * para.len() + 1;
+    d.story_mut(sid).unwrap().format_chars(second.clone(), |f| f.over.language = Some("Swedish".into()));
+    let cs = compose_story(&d, sid, &ComposeOptions::default());
+    let hyphenated = |r: &Range<usize>| all_lines(&cs).iter().filter(|l| l.hyphenated && r.contains(&l.range.start)).count();
+    assert!(hyphenated(&(0..second.start)) > 0, "the English paragraph before hyphenates");
+    assert_eq!(hyphenated(&second), 0, "Swedish isn't hyphenated with English rules");
+    assert!(hyphenated(&(second.end..text.len())) > 0, "the English paragraph after hyphenates");
+}
+
+#[test]
+fn story_runs_are_checked_for_language_once_per_composition() {
+    let para = "Some words in italic and the rest in roman.";
+    let text = vec![para; 30].join("\n");
+    let (mut d, sid, _) = doc_with(&text, Rect::new(36.0, 36.0, 576.0, 2000.0), ParaAttrs::default());
+    let st = d.story_mut(sid).unwrap();
+    for i in 0..30 {
+        let at = i * (para.len() + 1) + 11;
+        st.format_chars(at..at + 6, |f| f.over.font_style = Some("Italic".into()));
+    }
+    for language in [None, Some("Swedish")] {
+        if let Some(language) = language {
+            d.story_mut(sid).unwrap().format_chars(0..4, |f| f.over.language = Some(language.into()));
+        }
+        PLAIN_ENGLISH_SCANS.with(|n| n.set(0));
+        let cs = compose_story(&d, sid, &ComposeOptions::default());
+        assert!(!cs.is_overset() && cs.line_count() >= 30, "every paragraph is composed");
+        assert_eq!(PLAIN_ENGLISH_SCANS.with(|n| n.get()), 1, "{language:?}");
+    }
+    // A paragraph whose own language isn't English never asks.
+    d.story_mut(sid).unwrap().format_paras(0..text.len(), |p| p.chars.language = Some("Swedish".into()));
+    PLAIN_ENGLISH_SCANS.with(|n| n.set(0));
+    let cs = compose_story(&d, sid, &ComposeOptions::default());
+    assert!(!cs.is_overset() && cs.line_count() >= 30, "every paragraph is composed");
+    assert_eq!(PLAIN_ENGLISH_SCANS.with(|n| n.get()), 0, "Swedish paragraphs");
+}
+
 // A text frame's bottom inset constrains its last baseline. The full font descent
 // still belongs to the line metrics, caret geometry and measured content height.
 fn baseline_fit_doc(text: &str, height: f64) -> (Document, StoryId, ItemId) {
@@ -6319,6 +6603,257 @@ fn drop_cap_box_follows_vertical_justification() {
     let (da, db) = (a.drop_cap.unwrap(), b.drop_cap.unwrap());
     assert!((db.baseline - da.baseline - dy).abs() < 1e-6);
     assert!((db.rect.y0 - da.rect.y0 - dy).abs() < 1e-6 && (db.rect.y1 - da.rect.y1 - dy).abs() < 1e-6);
+}
+
+/// Ink top and bottom of a placed glyph on a line at `baseline`, y-down.
+fn ink_span(g: &PlacedGlyph, baseline: f64) -> (f64, f64) {
+    let ink = designcraft_geom::Shape::bounding_box(&*designcraft_fonts::FontDb::global().outline(&g.face, g.gid));
+    (baseline + g.y + ink.y0 * g.sy, baseline + g.y + ink.y1 * g.sy)
+}
+
+/// Hangul has no cap height: a Hangul drop cap scaled by the cap height comes out too large and
+/// runs into the line below its last one.
+#[test]
+fn a_hangul_drop_cap_is_sized_by_its_ink() {
+    // 가 is drawn as g (ink below the baseline, none up to the cap line), the text after it as H.
+    let mut map = vec![('가', 'g'), (' ', ' ')];
+    map.extend("나다라마바사".chars().map(|c| (c, 'H')));
+    let font = designcraft_fonts::testing::font_mapping("DC Test Drop Hangul", &map).unwrap();
+    designcraft_fonts::FontDb::global().add_font(font);
+    let text = ["가나다라 마바사"; 30].join(" ");
+    let (mut d, sid, _) = drop_doc(&text, drop_cap(3, 1));
+    d.story_mut(sid).unwrap().format_chars(0..text.len(), |f| f.over.font_family = Some("DC Test Drop Hangul".into()));
+    let cs = compose_story(&d, sid, &ComposeOptions::default());
+    let lines = all_lines(&cs);
+    let dc = &lines[0].glyphs[0];
+    assert_eq!((dc.byte, dc.len), (0, '가'.len_utf8()));
+    let (top, bottom) = ink_span(dc, lines[0].baseline);
+    let body = lines[0].glyphs.iter().find(|g| g.byte == '가'.len_utf8()).unwrap();
+    // Its ink runs from the ink top of the text on line 1 down to the ink bottom of the text on
+    // line 3 (its 가s, drawn as g), not past it into line 4.
+    let text_bottom = lines[2].glyphs.iter().map(|g| ink_span(g, lines[2].baseline)).filter(|(t, b)| b > t).map(|(_, b)| b).fold(f64::MIN, f64::max);
+    assert!(text_bottom > lines[2].baseline + 1.0, "line 3's text is inked below its baseline");
+    assert!((bottom - text_bottom).abs() < 0.01, "ink bottom {bottom}, line 3's text {text_bottom}");
+    assert!((top - ink_span(body, lines[0].baseline).0).abs() < 0.01, "ink top {top}");
+    // A one-line drop cap keeps its size and its baseline.
+    let (mut d, sid, _) = drop_doc(&text, drop_cap(1, 1));
+    d.story_mut(sid).unwrap().format_chars(0..text.len(), |f| f.over.font_family = Some("DC Test Drop Hangul".into()));
+    let cs = compose_story(&d, sid, &ComposeOptions::default());
+    let line = all_lines(&cs)[0];
+    let (dc, body) = (&line.glyphs[0], line.glyphs.iter().find(|g| g.byte == '가'.len_utf8()).unwrap());
+    assert!((dc.sy - body.sy).abs() < 1e-9 && dc.y.abs() < 1e-9, "one-line drop cap: sy {} vs {}, y {}", dc.sy, body.sy, dc.y);
+}
+
+/// A three-line drop cap of 가 drawn as `glyph` (font `family`), the text after it (no 가) as H,
+/// after `edit` (given the story and its text's length).
+fn hangul_drop_cap(family: &str, glyph: char, edit: impl FnOnce(&mut designcraft_doc::Story, usize)) -> ComposedStory {
+    hangul_drop_cap_of(family, glyph, 'H', "가", edit)
+}
+
+/// A three-line drop cap of `cap` (its 가 drawn as `glyph`), the text after it drawn as `body`.
+fn hangul_drop_cap_of(family: &str, glyph: char, body: char, cap: &str, edit: impl FnOnce(&mut designcraft_doc::Story, usize)) -> ComposedStory {
+    let mut map = vec![
+        ('가', glyph),
+        (' ', ' '),
+        ('\u{A0}', ' '),
+        ('\u{202F}', ' '),
+        ('Ａ', 'A'),
+        ('１', '1'),
+        ('“', '"'),
+        ('"', '"'),
+        ('(', '('),
+        ('「', '('),
+        ('（', '('),
+        ('、', ','),
+    ];
+    map.extend("나다라마바사".chars().map(|c| (c, body)));
+    let font = designcraft_fonts::testing::font_mapping(family, &map).unwrap();
+    designcraft_fonts::FontDb::global().add_font(font);
+    let text = format!("{cap}{}", ["나다라 마바사"; 30].join(" "));
+    let (mut d, sid, _) = drop_doc(&text, drop_cap(3, cap.chars().count() as u32));
+    let story = d.story_mut(sid).unwrap();
+    story.format_chars(0..text.len(), |f| f.over.font_family = Some(family.into()));
+    edit(story, text.len());
+    compose_story(&d, sid, &ComposeOptions::default())
+}
+
+/// CJK text is inked below its baseline too: a CJK drop cap is fitted ink to ink, its ink bottom
+/// on the text's ink bottom on its last line, not on the baseline above it.
+#[test]
+fn a_cjk_drop_cap_ends_at_the_ink_bottom_of_the_text_beside_it() {
+    // The text after the drop cap is drawn as p (ink below the baseline).
+    let cs = hangul_drop_cap_of("DC Test Drop Hangul Inked Text", 'g', 'p', "가", |_, _| {});
+    let lines = all_lines(&cs);
+    let dc = &lines[0].glyphs[0];
+    let (top, bottom) = ink_span(dc, lines[0].baseline);
+    let body = |l: usize| {
+        let line = lines[l];
+        // The first inked glyph of the text (spaces have no ink).
+        let inked = line.glyphs.iter().filter(|g| g.byte > 0).map(|g| ink_span(g, line.baseline)).find(|(t, b)| b > t);
+        inked.unwrap()
+    };
+    assert!(body(2).1 > lines[2].baseline + 1.0, "the text is inked below its baseline");
+    assert!((bottom - body(2).1).abs() < 0.01, "ink bottom {bottom}, the text's on line 3 {}", body(2).1);
+    assert!((top - body(0).0).abs() < 0.01, "ink top {top}, the text's on line 1 {}", body(0).0);
+}
+
+/// The text's ink is measured on its first CJK characters (up to 16) and stands for every line:
+/// line N isn't set until the cap's size is known, so its own characters don't move the cap. With
+/// shallow text first and deep text only later (and the other way round), the cap's ink bottom
+/// sits the sample's depth below line 3's baseline, not at line 3's own ink bottom.
+#[test]
+fn a_cjk_drop_cap_is_fitted_to_the_ink_of_the_first_characters_after_it() {
+    // 나 is drawn as H (no ink below the baseline), 다 as p (ink below it).
+    let map = [('가', 'g'), ('나', 'H'), ('다', 'p'), (' ', ' ')];
+    let font = designcraft_fonts::testing::font_mapping("DC Test Drop Hangul Sample", &map).unwrap();
+    designcraft_fonts::FontDb::global().add_font(font);
+    for (first, later) in [('나', '다'), ('다', '나')] {
+        // 16 characters of `first` (the sample), then `later` to the end.
+        let word = |c: char| c.to_string().repeat(4);
+        let mut words = vec![word(first); 4];
+        words.extend(std::iter::repeat_n(word(later), 60));
+        let text = format!("가{}", words.join(" "));
+        let (mut d, sid, _) = drop_doc(&text, drop_cap(3, 1));
+        d.story_mut(sid).unwrap().format_chars(0..text.len(), |f| f.over.font_family = Some("DC Test Drop Hangul Sample".into()));
+        let cs = compose_story(&d, sid, &ComposeOptions::default());
+        let lines = all_lines(&cs);
+        let (_, bottom) = ink_span(&lines[0].glyphs[0], lines[0].baseline);
+        let depth = |l: usize, c: char| {
+            let line = lines[l];
+            let of_c = |g: &&PlacedGlyph| g.byte > 0 && text.get(g.byte..).is_some_and(|s| s.starts_with(c));
+            line.glyphs.iter().filter(of_c).map(|g| ink_span(g, line.baseline).1 - line.baseline).fold(f64::MIN, f64::max)
+        };
+        let sample = depth(0, first);
+        let line_3 = depth(2, later);
+        assert!(line_3 > f64::MIN, "{first}…{later}: line 3 holds {later}");
+        assert!((sample - line_3).abs() > 1.0, "{first}…{later}: line 3's ink depth {line_3} differs from the sample's {sample}");
+        assert!(
+            (bottom - (lines[2].baseline + sample)).abs() < 0.01,
+            "{first}…{later}: ink bottom {bottom}, the sample's depth below line 3's baseline {}",
+            lines[2].baseline + sample
+        );
+    }
+}
+
+/// A space among a CJK drop cap's characters (가 and a space, two characters) keeps it CJK.
+#[test]
+fn a_space_in_a_cjk_drop_cap_keeps_it_sized_by_its_ink() {
+    let cs = hangul_drop_cap_of("DC Test Drop Hangul Space", 'g', 'H', "가 ", |_, _| {});
+    let lines = all_lines(&cs);
+    let dc = &lines[0].glyphs[0];
+    let (_, bottom) = ink_span(dc, lines[0].baseline);
+    assert!((bottom - lines[2].baseline).abs() < 0.01, "ink bottom {bottom}, line 3 {}", lines[2].baseline);
+}
+
+/// A nonbreaking space among a CJK drop cap's characters keeps it CJK, as a space does.
+#[test]
+fn a_nonbreaking_space_in_a_cjk_drop_cap_keeps_it_sized_by_its_ink() {
+    let cs = hangul_drop_cap_of("DC Test Drop Hangul Nbsp", 'g', 'H', "가\u{A0}", |_, _| {});
+    let lines = all_lines(&cs);
+    let dc = &lines[0].glyphs[0];
+    let (_, bottom) = ink_span(dc, lines[0].baseline);
+    assert!((bottom - lines[2].baseline).abs() < 0.01, "ink bottom {bottom}, line 3 {}", lines[2].baseline);
+}
+
+/// Punctuation and a narrow no-break space among a CJK drop cap's characters keep it CJK: only a
+/// letter or a digit that isn't CJK makes it mixed. Nor do they count toward its ink, CJK
+/// punctuation (「, （, 、) included: its CJK letter runs from the text's ink top on line 1 to its
+/// ink bottom on line 3, however far a quote or a bracket reaches.
+#[test]
+fn punctuation_in_a_cjk_drop_cap_keeps_it_sized_by_its_ink() {
+    for (family, cap) in [
+        ("DC Test Drop Hangul Curly Quote", "“가"),
+        ("DC Test Drop Hangul Quote", "\"가"),
+        ("DC Test Drop Hangul Paren", "(가"),
+        ("DC Test Drop Hangul Narrow Nbsp", "가\u{202F}"),
+        ("DC Test Drop Hangul Corner Bracket", "「가"),
+        ("DC Test Drop Hangul Fullwidth Paren", "（가"),
+        ("DC Test Drop Hangul Ideographic Comma", "가、"),
+    ] {
+        let cs = hangul_drop_cap_of(family, 'g', 'H', cap, |_, _| {});
+        let lines = all_lines(&cs);
+        let ga = cap.find('가').unwrap();
+        let dc = lines[0].glyphs.iter().find(|g| g.byte == ga).unwrap();
+        let (top, bottom) = ink_span(dc, lines[0].baseline);
+        assert!((bottom - lines[2].baseline).abs() < 0.01, "{cap}: ink bottom {bottom}, line 3 {}", lines[2].baseline);
+        let body = lines[0].glyphs.iter().find(|g| g.byte > cap.len()).unwrap();
+        assert!((top - ink_span(body, lines[0].baseline).0).abs() < 0.01, "{cap}: ink top {top}, the text's {}", ink_span(body, lines[0].baseline).0);
+    }
+}
+
+/// Text inked only below its baseline still has ink to measure: a CJK drop cap beside it is sized
+/// by that ink, not by the cap height.
+#[test]
+fn a_cjk_drop_cap_beside_text_inked_below_its_baseline_is_sized_by_its_ink() {
+    // The text after the drop cap is drawn as _ (ink only below the baseline).
+    let cs = hangul_drop_cap_of("DC Test Drop Hangul Underscore Text", 'g', '_', "가", |_, _| {});
+    let lines = all_lines(&cs);
+    let dc = &lines[0].glyphs[0];
+    let (top, bottom) = ink_span(dc, lines[0].baseline);
+    let body = |l: usize| {
+        let line = lines[l];
+        line.glyphs.iter().filter(|g| g.byte > 0).map(|g| ink_span(g, line.baseline)).find(|(t, b)| b > t).unwrap()
+    };
+    assert!(body(0).0 > lines[0].baseline, "the text is inked only below its baseline");
+    assert!((bottom - body(2).1).abs() < 0.01, "ink bottom {bottom}, the text's on line 3 {}", body(2).1);
+    assert!((top - body(0).0).abs() < 0.01, "ink top {top}, the text's on line 1 {}", body(0).0);
+}
+
+/// A fullwidth Latin letter or digit (Ａ, １) is a Latin letter or a digit: with one, a CJK drop
+/// cap is a mixed cap, sized by the cap height and set on its last line's baseline.
+#[test]
+fn a_fullwidth_letter_or_digit_makes_a_cjk_drop_cap_mixed() {
+    for (family, cap) in [("DC Test Drop Hangul Fullwidth A", "가Ａ"), ("DC Test Drop Hangul Fullwidth 1", "가１")] {
+        let cs = hangul_drop_cap_of(family, 'g', 'H', cap, |_, _| {});
+        let lines = all_lines(&cs);
+        let dc = &lines[0].glyphs[0];
+        assert!((lines[0].baseline + dc.y - lines[2].baseline).abs() < 1e-6, "{cap}: drop cap baseline {}", lines[0].baseline + dc.y);
+    }
+}
+
+/// Many CJK letters have no ink below the baseline (二, へ, ハ, and 으 in some Hangul fonts): a
+/// drop cap of one is lowered so its ink bottom still sits on its last line's baseline.
+#[test]
+fn a_cjk_drop_cap_inked_above_the_baseline_is_lowered_onto_it() {
+    // ^ is inked from 0.28 em up to 0.67 em, none of it below the baseline.
+    let cs = hangul_drop_cap("DC Test Drop Hangul Above", '^', |_, _| {});
+    let lines = all_lines(&cs);
+    let (dc, body) = (&lines[0].glyphs[0], lines[0].glyphs.iter().find(|g| g.byte == '가'.len_utf8()).unwrap());
+    let (top, bottom) = ink_span(dc, lines[0].baseline);
+    assert!((bottom - lines[2].baseline).abs() < 0.01, "ink bottom {bottom}, line 3 {}", lines[2].baseline);
+    assert!((top - ink_span(body, lines[0].baseline).0).abs() < 0.01, "ink top {top}");
+}
+
+/// A flat CJK cap (一, ー, 〜) is a stroke, not a letter-sized shape: sized by its ink it would be
+/// blown up to fill the drop. It keeps the cap-height sizing.
+#[test]
+fn a_flat_cjk_drop_cap_is_sized_by_the_cap_height() {
+    // ~ is inked from 0.26 em up to 0.4 em.
+    let cs = hangul_drop_cap("DC Test Drop Hangul Flat", '~', |_, _| {});
+    let lines = all_lines(&cs);
+    let (dc, body) = (&lines[0].glyphs[0], lines[0].glyphs.iter().find(|g| g.byte == '가'.len_utf8()).unwrap());
+    assert!((lines[0].baseline + dc.y - lines[2].baseline).abs() < 1e-6, "drop cap baseline {}", lines[0].baseline + dc.y);
+    let top = lines[2].baseline - cap_of(dc);
+    assert!((top - (lines[0].baseline - cap_of(body))).abs() < 0.01, "cap top {top}");
+}
+
+/// A CJK drop cap is fitted to the unshifted text, as a Latin one is to its cap height: a baseline
+/// shift on the drop cap moves it by that shift, one on the text beside it leaves it alone.
+#[test]
+fn a_cjk_drop_cap_is_fitted_before_baseline_shift() {
+    let family = "DC Test Drop Hangul Shift";
+    // The drop cap's ink bottom (relative to line 3's baseline) and its scale.
+    let fit = |cs: &ComposedStory| {
+        let lines = all_lines(cs);
+        let dc = &lines[0].glyphs[0];
+        (ink_span(dc, lines[0].baseline).1 - lines[2].baseline, dc.sy)
+    };
+    let plain = fit(&hangul_drop_cap(family, 'g', |_, _| {}));
+    let cap = '가'.len_utf8();
+    let raised = fit(&hangul_drop_cap(family, 'g', |s, _| s.format_chars(0..cap, |f| f.over.baseline_shift = Some(2.0))));
+    assert!((raised.0 - (plain.0 - 2.0)).abs() < 1e-6 && (raised.1 - plain.1).abs() < 1e-9, "{raised:?} vs {plain:?}");
+    let text = fit(&hangul_drop_cap(family, 'g', |s, n| s.format_chars(cap..n, |f| f.over.baseline_shift = Some(2.0))));
+    assert!((text.0 - plain.0).abs() < 1e-6 && (text.1 - plain.1).abs() < 1e-9, "{text:?} vs {plain:?}");
 }
 
 #[test]
@@ -10311,10 +10846,20 @@ fn a_word_longer_than_the_line_breaks_at_the_column_edge() {
                 let lines = tracked_lines(&long, 72.0, para, tracking);
                 let what = format!("{composer:?} {align:?} tracking {tracking}");
                 assert!(lines.len() >= 4, "{what}: {} lines", lines.len());
-                for l in &lines {
+                for (n, l) in lines.iter().enumerate() {
                     let ink: Vec<_> = l.glyphs.iter().filter(|g| g.visible && g.adv > 0.0).collect();
                     let right = ink.iter().map(|g| g.x + g.adv.min(natural[&g.byte])).fold(l.x0, f64::max);
-                    assert!(l.end_x <= l.x1 + 0.02 && right <= l.x1 + 0.02, "{what}: line {:?} ends at {} past {}", l.range, l.end_x, l.x1);
+                    // As in InDesign, the tracking after the last glyph of a line hangs: it doesn't have to fit.
+                    // A justified line that isn't the paragraph's last is shrunk flush instead.
+                    let flush = align == Align::LeftJustified && n + 1 < lines.len();
+                    let trailing = if flush { 0.0 } else { tracking / 1000.0 * 12.0 };
+                    assert!(
+                        l.end_x - trailing <= l.x1 + 0.02 && right - trailing <= l.x1 + 0.02,
+                        "{what}: line {:?} ends at {} past {}",
+                        l.range,
+                        l.end_x,
+                        l.x1
+                    );
                     for w in ink.windows(2) {
                         assert!(w[1].x >= w[0].x + natural[&w[0].byte] - 1e-6, "{what}: glyphs overlap at {}", w[1].byte);
                     }
@@ -14093,6 +14638,309 @@ fn cross_reference_text_breaks_at_its_spaces() {
             assert!(words.contains(&w), "a line breaks inside a word: {w:?} in {lines:?}");
         }
     }
+}
+
+#[test]
+fn tracking_after_the_last_glyph_of_a_line_does_not_have_to_fit() {
+    // InDesign sets a line of tracked text in a measure that holds every glyph but the tracking after the last.
+    let (mut d, sid, fid) = doc_with("nnnn", Rect::new(0.0, 0.0, 300.0, 100.0), ParaAttrs { hyphenate: Some(false), ..Default::default() });
+    d.story_mut(sid).unwrap().format_chars(0..4, |f| f.over.tracking = Some(500.0));
+    let wide = compose_story(&d, sid, &ComposeOptions::default());
+    let end_x = wide.frames[0].lines[0].end_x;
+    let tracking = 500.0 / 1000.0 * 12.0;
+    d.item_mut(fid).unwrap().path = designcraft_geom::shapes::rectangle(Rect::new(0.0, 0.0, end_x - tracking + 0.5, 100.0));
+    let cs = compose_story(&d, sid, &ComposeOptions::default());
+    assert_eq!(all_lines(&cs).len(), 1, "the line fits without its trailing tracking");
+    assert!(!cs.is_overset());
+}
+
+#[test]
+fn a_line_that_fits_only_by_hanging_its_last_glyph_keeps_it_before_a_forced_line_break() {
+    // The fill glue before a forced line break carries the hang of the break after it: the comma
+    // hangs past the measure, and the line is not given up (comma wrapped, or the line overset).
+    let k = designcraft_doc::cjk::Kinsoku { name: "Test".into(), no_start: ",".into(), hanging: ",".into(), ..Default::default() };
+    for align in [Align::Left, Align::LeftJustified] {
+        let para = ParaAttrs {
+            align: Some(align),
+            hyphenate: Some(false),
+            kinsoku: Some(Some(k.clone())),
+            kinsoku_hang: Some(designcraft_doc::cjk::KinsokuHang::Regular),
+            ..Default::default()
+        };
+        let (mut d, sid, fid) = doc_with("AB,\u{2028}AB", Rect::new(0.0, 0.0, 300.0, 100.0), para);
+        let initial = compose_story(&d, sid, &ComposeOptions::default());
+        let text_w = initial.frames[0].lines[0].glyphs.iter().take(2).map(|g| g.adv).sum::<f64>();
+        d.item_mut(fid).unwrap().path = designcraft_geom::shapes::rectangle(Rect::new(0.0, 0.0, text_w + 1.0, 100.0));
+        let cs = compose_story(&d, sid, &ComposeOptions::default());
+        let lines = all_lines(&cs);
+        assert_eq!(lines.len(), 2, "{align:?}");
+        assert_eq!(lines[0].glyphs.iter().filter(|g| g.visible).count(), 3, "{align:?}: the comma stays on the first line");
+        assert!(!cs.is_overset(), "{align:?}");
+    }
+}
+
+#[test]
+fn a_trailing_tab_stop_a_hair_beyond_the_frame_edge_still_fits() {
+    // InDesign kept a tab on the line whose stop lies 0.07 pt beyond the frame (a label frame made to
+    // end at its tab stop, its width stored with rounding): the tab doesn't wrap the line.
+    let (d, sid, _) = doc_with("AB\t", Rect::new(0.0, 0.0, 36.0 - 0.07, 100.0), ParaAttrs::default());
+    let cs = compose_story(&d, sid, &ComposeOptions::default());
+    assert_eq!(all_lines(&cs).len(), 1);
+    assert!(!cs.is_overset());
+}
+
+#[test]
+fn trailing_tracking_does_not_move_aligned_lines_that_already_fit() {
+    // The hang applies only to a line that would otherwise overflow: a tracked line that fits is
+    // placed as it always was, right-aligned text ending at the edge and centred text in the middle.
+    for tracking in [0.0, 200.0] {
+        for align in [Align::Right, Align::Center] {
+            let para = ParaAttrs { align: Some(align), hyphenate: Some(false), ..Default::default() };
+            let (mut d, sid, _) = doc_with("nn", Rect::new(0.0, 0.0, 300.0, 100.0), para);
+            d.story_mut(sid).unwrap().format_chars(0..2, |f| f.over.tracking = Some(tracking));
+            let line = compose_story(&d, sid, &ComposeOptions::default()).frames[0].lines[0].clone();
+            let (start, end) = (line.glyphs[0].x, line.end_x);
+            match align {
+                Align::Right => assert!((end - line.x1).abs() < 0.02, "right, tracking {tracking}: ends at {end}, edge {}", line.x1),
+                _ => assert!(((start + end) / 2.0 - (line.x0 + line.x1) / 2.0).abs() < 0.02, "centre, tracking {tracking}"),
+            }
+        }
+    }
+}
+
+/// Lines of `text` in a frame `width` wide with tracking 500 on every character, for `para`.
+fn tracked_with(text: &str, width: f64, para: &ParaAttrs) -> Vec<Line> {
+    tracked_lines(text, width, para.clone(), 500.0)
+}
+
+/// The tracking of 500 on 12 pt text.
+const TRACK_500: f64 = 500.0 / 1000.0 * 12.0;
+
+#[test]
+fn tracking_hangs_after_every_word_that_ends_a_ragged_line() {
+    use designcraft_doc::Composer;
+    for composer in [Composer::Paragraph, Composer::SingleLine] {
+        let para = ParaAttrs { composer: Some(composer), align: Some(Align::Left), hyphenate: Some(false), ..Default::default() };
+        let two = tracked_with("nnnn nnnn", 1e5, &para).remove(0);
+        // Holds the two words but not the tracking after the second.
+        let width = two.end_x - two.x0 - TRACK_500 + 0.5;
+        assert_eq!(tracked_with("nnnn nnnn", width, &para).len(), 1, "{composer:?}: two words");
+        let lines = tracked_with("nnnn nnnn nnnn", width, &para);
+        assert_eq!(lines.len(), 2, "{composer:?}: three words");
+        assert_eq!(&"nnnn nnnn nnnn"[lines[0].range.clone()], "nnnn nnnn ", "{composer:?}: the first line holds two words");
+    }
+}
+
+#[test]
+fn justified_lines_shrink_flush_instead_of_hanging_their_tracking() {
+    use designcraft_doc::Composer;
+    for composer in [Composer::Paragraph, Composer::SingleLine] {
+        for tracking in [50.0, 300.0] {
+            let para = ParaAttrs { composer: Some(composer), align: Some(Align::LeftJustified), hyphenate: Some(false), ..Default::default() };
+            let lines = tracked_lines(&[LOREM; 3].join(" "), 220.0, para, tracking);
+            assert!(lines.len() > 4);
+            for l in &lines[..lines.len() - 1] {
+                assert!(l.end_x <= l.x1 + 0.02, "{composer:?} tracking {tracking}: line {:?} ends at {} past {}", l.range, l.end_x, l.x1);
+            }
+        }
+    }
+}
+
+#[test]
+fn tsume_leaves_no_tracking_to_hang() {
+    use designcraft_doc::Composer;
+    for composer in [Composer::Paragraph, Composer::SingleLine] {
+        let para = ParaAttrs { composer: Some(composer), hyphenate: Some(false), ..Default::default() };
+        let measure = |width: f64| {
+            let (mut d, sid, _) = doc_with("nnnn", Rect::new(0.0, 0.0, width, 4000.0), para.clone());
+            d.story_mut(sid).unwrap().format_chars(0..4, |f| {
+                f.over.tracking = Some(500.0);
+                f.over.tsume = Some(1.0);
+            });
+            all_lines(&compose_story(&d, sid, &ComposeOptions::default())).into_iter().cloned().collect::<Vec<_>>()
+        };
+        let one = measure(1e5).remove(0);
+        let lines = measure(one.end_x - one.x0 - TRACK_500 + 0.5);
+        assert!(lines.len() > 1, "{composer:?}: the word is {} wide and was set on one line", one.end_x - one.x0);
+    }
+}
+
+#[test]
+fn tate_chu_yoko_leaves_no_tracking_to_hang() {
+    use designcraft_doc::Composer;
+    let compose = |width: f64| {
+        let mut d = Document::new(&designcraft_doc::build::NewDocument::default());
+        let lid = d.default_layer();
+        let para = ParaAttrs { composer: Some(Composer::Paragraph), hyphenate: Some(false), ..Default::default() };
+        let (_, sid) =
+            d.add_text_frame(SpreadRef::Doc(0), Rect::new(0.0, 0.0, 400.0, width), lid, "ab12", ParaFormat { para, ..Default::default() }).unwrap();
+        d.story_mut(sid).unwrap().vertical = true;
+        d.story_mut(sid).unwrap().format_chars(0..4, |f| f.over.tracking = Some(500.0));
+        d.story_mut(sid).unwrap().format_chars(2..4, |f| f.over.tate_chu_yoko = Some(true));
+        let cs = compose_story(&d, sid, &ComposeOptions::default());
+        all_lines(&cs).into_iter().cloned().collect::<Vec<_>>()
+    };
+    let one = compose(1e4);
+    assert_eq!(one.len(), 1);
+    // The line runs along the frame's height here: the end is how far the glyphs advance.
+    let along: f64 = one[0].glyphs.iter().map(|g| g.adv).sum();
+    let lines = compose(along - TRACK_500 + 0.5);
+    assert!(lines.len() > 1, "set in {} lines", lines.len());
+}
+
+#[test]
+fn a_hyphenated_part_of_a_word_keeps_its_emergency_breaks() {
+    let para = ParaAttrs { composer: Some(designcraft_doc::Composer::Paragraph), align: Some(Align::Left), ..Default::default() };
+    let first = tracked_with("nnnnnnnn", 1e5, &para).remove(0);
+    let part = first.end_x - first.x0;
+    // The first part is too wide by less than its last tracking, but a hyphen after it would lie inside the line.
+    let lines = tracked_with("nnnnnnnn\u{ad}nnnn", part - TRACK_500 / 2.0, &para);
+    for l in &lines {
+        let hung = l.glyphs.last().is_some_and(|g| g.len == 0 && g.rendered_char == '-');
+        let hang = if hung { 0.0 } else { TRACK_500 };
+        assert!(l.end_x - hang <= l.x1 + 0.02, "line {:?} ends at {} past {}", l.range, l.end_x, l.x1);
+    }
+}
+
+#[test]
+fn right_aligned_lines_that_fit_through_the_optical_hang_stay_in_place() {
+    let para = ParaAttrs { align: Some(Align::Right), optical_margin: Some(true), hyphenate: Some(false), ..Default::default() };
+    let text = "\u{201C}nnnn";
+    let left = ParaAttrs { align: Some(Align::Left), ..para.clone() };
+    let wide = tracked_with(text, 1e5, &left).remove(0);
+    let hang = wide.x0 - wide.glyphs[0].x;
+    assert!(hang > 0.1, "the quote hangs {hang}");
+    // Fits only because the quote hangs on the left.
+    let lines = tracked_with(text, wide.end_x - wide.x0, &para);
+    assert_eq!(lines.len(), 1);
+    let l = &lines[0];
+    assert!((l.end_x - l.x1).abs() < 0.02, "ends at {}, edge {}", l.end_x, l.x1);
+    assert!((l.glyphs[0].x - (l.x0 - hang)).abs() < 0.02, "starts at {}", l.glyphs[0].x);
+}
+
+#[test]
+fn emergency_breaks_hang_the_tracking_with_both_composers() {
+    use designcraft_doc::Composer;
+    let text = "n".repeat(16);
+    for composer in [Composer::Paragraph, Composer::SingleLine] {
+        let para = ParaAttrs { composer: Some(composer), align: Some(Align::Left), hyphenate: Some(false), ..Default::default() };
+        let one = tracked_with(&text, 1e5, &para).remove(0);
+        let step = (one.end_x - one.x0) / 16.0;
+        let lines = tracked_with(&text, 4.0 * step - TRACK_500 + 0.5, &para);
+        assert_eq!(lines.len(), 4, "{composer:?}: {:?}", lines.iter().map(|l| l.range.clone()).collect::<Vec<_>>());
+    }
+}
+
+#[test]
+fn a_word_followed_by_zero_width_text_hangs_its_tracking() {
+    let para =
+        ParaAttrs { composer: Some(designcraft_doc::Composer::Paragraph), align: Some(Align::Left), hyphenate: Some(false), ..Default::default() };
+    let word = tracked_with("nnnn", 1e5, &para).remove(0);
+    let width = word.end_x - word.x0 - TRACK_500 + 0.5;
+    assert_eq!(tracked_with("nnnn", width, &para).len(), 1);
+    // Two hidden letters after the word take no room, so the word still ends the line.
+    let (mut d, sid, _) = doc_with("nnnnxx", Rect::new(0.0, 0.0, width, 4000.0), para);
+    d.conditions.push(designcraft_doc::Condition { name: "Hidden".into(), color: [0, 0, 0], visible: false });
+    d.story_mut(sid).unwrap().format_chars(0..4, |f| f.over.tracking = Some(500.0));
+    d.story_mut(sid).unwrap().format_chars(4..6, |f| f.over.conditions = Some(vec!["Hidden".into()]));
+    let cs = compose_story(&d, sid, &ComposeOptions::default());
+    assert_eq!(all_lines(&cs).len(), 1);
+}
+
+#[test]
+fn push_out_first_hangs_the_tracking_at_a_space() {
+    let text = "nn-nn nnnn nnnn";
+    let mut ends = Vec::new();
+    for kinsoku in [None, Some("KinsokuPushOutFirst".to_string())] {
+        let para = ParaAttrs {
+            composer: Some(designcraft_doc::Composer::SingleLine),
+            align: Some(Align::Left),
+            hyphenate: Some(false),
+            kinsoku_type: kinsoku,
+            ..Default::default()
+        };
+        let two = tracked_with("nn-nn nnnn", 1e5, &para).remove(0);
+        let lines = tracked_with(text, two.end_x - two.x0 - TRACK_500 + 0.5, &para);
+        ends.push(lines[0].range.end);
+    }
+    assert_eq!(&text[..ends[0]], "nn-nn nnnn ", "the default holds two words");
+    assert_eq!(ends[1], ends[0], "push-out-first the same");
+}
+
+#[test]
+fn a_tab_a_hair_beyond_the_edge_does_not_wrap_after_an_earlier_break_either() {
+    // With an earlier natural break on the line ("A B\t"), push-out-first kinsoku compared the tab
+    // with the 0.01 pt tolerance and wrapped it; the tab's own allowance applies there too.
+    let para = ParaAttrs { kinsoku_type: Some("KinsokuPushOutFirst".into()), ..Default::default() };
+    let (d, sid, _) = doc_with("A B\t", Rect::new(0.0, 0.0, 36.0 - 0.07, 100.0), para);
+    let cs = compose_story(&d, sid, &ComposeOptions::default());
+    assert_eq!(all_lines(&cs).len(), 1);
+    assert!(!cs.is_overset());
+}
+
+#[test]
+fn a_tab_a_hair_beyond_the_edge_is_a_natural_break_for_push_out_first() {
+    // The break right after a tab that runs 0.07 pt past the edge counts as a natural break like
+    // one at exactly the edge: when the next glyph overflows, the line breaks after the tab and not
+    // at the earlier space.
+    let para = ParaAttrs { kinsoku_type: Some("KinsokuPushOutFirst".into()), ..Default::default() };
+    let lines_at = |width: f64| {
+        let (d, sid, _) = doc_with("A B\t漢字", Rect::new(0.0, 0.0, width, 100.0), para.clone());
+        let cs = compose_story(&d, sid, &ComposeOptions::default());
+        all_lines(&cs).iter().map(|l| l.glyphs.iter().filter(|g| g.visible).map(|g| g.rendered_char).collect::<String>()).collect::<Vec<_>>()
+    };
+    let exact = lines_at(36.0);
+    assert_eq!(lines_at(36.0 - 0.07), exact);
+    assert_eq!(exact.len(), 2, "{exact:?}");
+}
+
+/// The brackets of a footnote's number before its text are mirrored in a right-to-left footnote.
+/// The number is generated glyphs, which mirroring skipped, so `(١)` read `)١(` (#2964).
+#[test]
+fn a_right_to_left_footnote_mirrors_the_brackets_of_its_number() {
+    // The glyphs the number's opening and closing brackets are drawn with.
+    let brackets = |direction| {
+        let (mut d, sid, fid) = doc_with("Body text.", Rect::new(36.0, 36.0, 400.0, 400.0), ParaAttrs::default());
+        d.footnote_options.prefix = "(".into();
+        d.footnote_options.suffix = ")".into();
+        d.footnote_options.affix_in = designcraft_doc::notes::AffixIn::Both;
+        let para = ParaFormat { para: ParaAttrs { direction: Some(direction), ..Default::default() }, ..Default::default() };
+        d.story_mut(sid).unwrap().insert_note(5, "Note text.", para);
+        let cs = compose_story(&d, sid, &ComposeOptions::default());
+        let note = &cs.frame(fid).unwrap().notes[0].text;
+        let gid = |s: &str| note.frames[0].lines[0].glyphs.iter().find(|g| g.generated_text.as_deref() == Some(s)).map(|g| g.gid).unwrap();
+        (gid("("), gid(")"))
+    };
+    let (open, close) = brackets(designcraft_doc::TextDirection::LeftToRight);
+    assert_ne!(open, close);
+    assert_eq!(brackets(designcraft_doc::TextDirection::RightToLeft), (close, open), "mirrored right to left");
+}
+
+/// In a right-to-left paragraph, a footnote reference with brackets reads like the same text typed
+/// there: `(1)`, opening bracket on the left. It always did; only the number before the footnote's
+/// text was reversed (#2964). The reference is laid out as one left-to-right unit, so its
+/// brackets keep their own glyphs.
+#[test]
+fn a_footnote_reference_in_right_to_left_text_reads_like_typed_brackets() {
+    let rtl = ParaAttrs { direction: Some(designcraft_doc::TextDirection::RightToLeft), ..Default::default() };
+    let (mut d, sid, fid) = doc_with("نص (1) نص كلمة", Rect::new(36.0, 36.0, 400.0, 400.0), rtl);
+    d.footnote_options.prefix = "(".into();
+    d.footnote_options.suffix = ")".into();
+    d.footnote_options.affix_in = designcraft_doc::notes::AffixIn::Both;
+    let at = d.story(sid).unwrap().text.find(" كلمة").unwrap();
+    d.story_mut(sid).unwrap().insert_note(at, "Note.", ParaFormat::default());
+    let cs = compose_story(&d, sid, &ComposeOptions::default());
+    let glyphs = &cs.frame(fid).unwrap().lines[0].glyphs;
+    // The bracket glyphs of a span, from left to right on the page.
+    let left_to_right = |span: std::ops::Range<usize>| {
+        let mut b: Vec<_> = glyphs.iter().filter(|g| span.contains(&g.byte) && matches!(g.rendered_char, '(' | ')')).map(|g| (g.x, g.gid)).collect();
+        b.sort_by(|a, b| a.0.total_cmp(&b.0));
+        b.into_iter().map(|(_, gid)| gid).collect::<Vec<_>>()
+    };
+    let typed = left_to_right(5..8);
+    assert_eq!(typed.len(), 2);
+    assert_ne!(typed[0], typed[1]);
+    assert_eq!(left_to_right(at..at + 3), typed, "the reference's brackets face like typed ones");
 }
 
 /// A font database whose one font is a host Arabic font with a tatweel, made an AAT font by an

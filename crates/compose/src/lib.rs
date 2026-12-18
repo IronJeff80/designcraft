@@ -35,6 +35,7 @@ mod warichu;
 pub mod wrap;
 pub mod xref;
 
+use std::cell::OnceCell;
 use std::collections::HashMap;
 use std::ops::Range;
 use std::rc::Rc;
@@ -220,6 +221,14 @@ impl PlacedGlyph {
         let c = Point::new(self.x + (origin - mid + half) / 2.0, baseline + self.y + (half - mid - origin) / 2.0);
         Some(designcraft_geom::Affine::rotate_about(turn, c))
     }
+}
+
+/// A CJK character as a drop cap counts it (see `drop_cap`): a letter or a digit set upright in
+/// vertical text (Hangul, Han, kana), but not CJK punctuation (「, （, 、), which doesn't count, nor
+/// a fullwidth Latin letter or digit (Ａ, ａ, １), which is a letter or a digit like the halfwidth
+/// ones and has their cap height.
+fn cjk_drop_cap_char(c: char) -> bool {
+    upright_in_vertical(c) && c.is_alphanumeric() && !matches!(c, '０'..='９' | 'Ａ'..='Ｚ' | 'ａ'..='ｚ')
 }
 
 /// Characters set upright (unrotated) in vertical text.
@@ -434,6 +443,12 @@ impl Region<'_> {
     fn fills(self, winding: i32) -> bool {
         if self.even_odd { winding % 2 != 0 } else { winding != 0 }
     }
+}
+
+/// A stroke's reach as the wrap uses it: never negative, and none when it is not a finite number
+/// (an absurd stroke weight), so the wrap goes on without the stroke instead of vanishing.
+fn finite_reach(r: f64) -> f64 {
+    if r.is_finite() { r.max(0.0) } else { 0.0 }
 }
 
 /// Points a contour outline may have; a larger outline wraps around its bounding box.
@@ -937,7 +952,10 @@ pub fn exclusion(doc: &Document, other: &Item, xf: Affine, inv: Affine, left_pag
     } else {
         other.path.transformed(xf).bounds()
     };
-    let e = wrap_exclusion(&other.wrap, b, || (!group).then(|| contour_path(doc, other, &other.wrap)), xf, inv, left_page);
+    // The offsets are measured from the outer edge of the stroke (a group has none of its own). The
+    // stroke reaches `outset` in the object's own units and is drawn through `xf`.
+    let outset = if group { 0.0 } else { other.stroke_outset() };
+    let e = wrap_exclusion(&other.wrap, b, outset, || (!group).then(|| contour_path(doc, other, &other.wrap)), xf, inv, left_page);
     nothing_visible_wraps_nothing(doc, other, &other.wrap, e)
 }
 
@@ -947,7 +965,7 @@ pub fn graphic_exclusion(doc: &Document, it: &Item, xf: Affine, inv: Affine, lef
     let g = it.graphic()?;
     let shown = g.shown_bounds(it.inner_bounds())?;
     let wrap = graphic_wrap_in_frame(g);
-    let e = wrap_exclusion(&wrap, Some(xf.transform_rect_bbox(shown)), || Some(contour_path(doc, it, &wrap)), xf, inv, left_page);
+    let e = wrap_exclusion(&wrap, Some(xf.transform_rect_bbox(shown)), 0.0, || Some(contour_path(doc, it, &wrap)), xf, inv, left_page);
     Some(nothing_visible_wraps_nothing(doc, it, &wrap, e))
 }
 
@@ -960,7 +978,8 @@ pub fn wrap_outline(doc: &Document, it: &Item, parent: Affine) -> Vec<Vec<Point>
     let xf = parent * it.xf;
     let group = it.shape == designcraft_doc::Shape::Group;
     let b = if group { group_has_bounds(it, 0).then(|| parent.transform_rect_bbox(it.bounds())) } else { it.path.transformed(xf).bounds() };
-    ring_points(wrap_boundary_rings(doc, it, &it.wrap, b, || (!group).then(|| contour_path(doc, it, &it.wrap)), xf))
+    let outset = if group { 0.0 } else { it.stroke_outset() };
+    ring_points(wrap_boundary_rings(doc, it, &it.wrap, b, outset, || (!group).then(|| contour_path(doc, it, &it.wrap)), xf))
 }
 
 /// Visual text-wrap boundary polylines for the graphic placed in `it` in spread space (empty when
@@ -973,7 +992,7 @@ pub fn graphic_wrap_outline(doc: &Document, it: &Item, parent: Affine) -> Vec<Ve
     let Some(shown) = g.shown_bounds(it.inner_bounds()) else { return Vec::new() };
     let xf = parent * it.xf;
     let wrap = graphic_wrap_in_frame(g);
-    ring_points(wrap_boundary_rings(doc, it, &wrap, Some(xf.transform_rect_bbox(shown)), || Some(contour_path(doc, it, &wrap)), xf))
+    ring_points(wrap_boundary_rings(doc, it, &wrap, Some(xf.transform_rect_bbox(shown)), 0.0, || Some(contour_path(doc, it, &wrap)), xf))
 }
 
 /// The wrap of graphic `g`, its custom boundary moved from the graphic's own space (InDesign
@@ -1011,7 +1030,8 @@ pub fn wrap_edit_path(doc: &Document, it: &Item, parent: Affine, content: bool) 
     } else {
         (it.path.transformed(xf).bounds(), xf.inverse())
     };
-    let rings = wrap_boundary_rings(doc, it, wrap, b, || Some(contour_path(doc, it, wrap)), xf);
+    let outset = if content { 0.0 } else { it.stroke_outset() };
+    let rings = wrap_boundary_rings(doc, it, wrap, b, outset, || Some(contour_path(doc, it, wrap)), xf);
     let subpaths: Vec<SubPath> = rings
         .into_iter()
         .filter_map(|r| {
@@ -1040,6 +1060,7 @@ fn wrap_boundary_rings(
     it: &Item,
     wrap: &designcraft_doc::TextWrap,
     b: Option<Rect>,
+    outset: f64,
     outline: impl FnOnce() -> Option<Outline>,
     xf: Affine,
 ) -> Vec<designcraft_geom::offset::Polyline> {
@@ -1059,16 +1080,35 @@ fn wrap_boundary_rings(
     if !wrap.offsets.iter().all(|v| v.is_finite()) {
         return Vec::new();
     }
+    let reach = stroke_reach(outset, xf);
     if wrap.mode == WrapMode::Contour
         && let Some(src) = outline()
     {
-        return match resolve_contour(b, &src, xf, wrap.offsets) {
+        // The boundary drawn on the canvas is one round offset, so it keeps the larger reach on every
+        // side; composition keeps the reach on each axis (see `wrap_exclusion`).
+        let reach = contour_reach(&src, reach);
+        return match resolve_contour(b, &src, xf, wrap.offsets, reach, reach.0.max(reach.1)) {
             ResolvedContour::Rings(rings) => rings,
             ResolvedContour::FallbackBox(fb) => rect_ring(fb),
         };
     }
     let o = wrap.offsets;
-    rect_ring(Rect::new(b.x0 - o[1], b.y0 - o[0], b.x1 + o[3], b.y1 + o[2]))
+    rect_ring(Rect::new(b.x0 - o[1] - reach.0, b.y0 - o[0] - reach.1, b.x1 + o[3] + reach.0, b.y1 + o[2] + reach.1))
+}
+
+/// How far a stroke reaching `outset` in an object's own units reaches on the spread along x and
+/// along y when drawn through `xf`: the extent of the transformed disk its round reach sweeps. A
+/// reach that is not finite (an absurd stroke weight) counts as none.
+fn stroke_reach(outset: f64, xf: Affine) -> (f64, f64) {
+    let [xa, xb, xc, xd, ..] = xf.as_coeffs();
+    (finite_reach(outset * xa.hypot(xc)), finite_reach(outset * xb.hypot(xd)))
+}
+
+/// The stroke reach a contour wrap along `src` keeps: only an outline that is the frame's own path
+/// lies along the stroke. One taken from the placed graphic (clipped by the frame) keeps the
+/// offset alone, as the stroke is not at its edges.
+fn contour_reach(src: &Outline, reach: (f64, f64)) -> (f64, f64) {
+    if src.frame.is_none() { reach } else { (0.0, 0.0) }
 }
 
 enum ResolvedContour {
@@ -1088,14 +1128,22 @@ fn resolve_custom_path(p: &designcraft_geom::PathData, xf: Affine, mode: WrapMod
     }
 }
 
-fn resolve_contour(b: Rect, src: &Outline, xf: Affine, offsets: [f64; 4]) -> ResolvedContour {
+/// The contour of `src` kept `offsets[0]` plus `ring_reach` away (a round offset), or, when it is
+/// too detailed, its bounds kept the stroke's `reach` (on the spread, along x and along y) further
+/// than the offsets.
+fn resolve_contour(b: Rect, src: &Outline, xf: Affine, offsets: [f64; 4], reach: (f64, f64), ring_reach: f64) -> ResolvedContour {
     if !offsets.iter().all(|v| v.is_finite()) {
         return ResolvedContour::Rings(Vec::new());
     }
-    let d = offsets[0].max(0.0);
+    let d = offsets[0].max(0.0) + ring_reach;
     match contour_offset_rings(src, xf, d) {
         Some(rings) => ResolvedContour::Rings(rings),
-        None => ResolvedContour::FallbackBox(Rect::new(b.x0 - offsets[1], b.y0 - offsets[0], b.x1 + offsets[3], b.y1 + offsets[2])),
+        None => ResolvedContour::FallbackBox(Rect::new(
+            b.x0 - offsets[1] - reach.0,
+            b.y0 - offsets[0] - reach.1,
+            b.x1 + offsets[3] + reach.0,
+            b.y1 + offsets[2] + reach.1,
+        )),
     }
 }
 
@@ -1136,11 +1184,13 @@ fn nothing_visible_wraps_nothing(doc: &Document, it: &Item, wrap: &designcraft_d
     e
 }
 
-/// The exclusion of `wrap` around an object with spread-space bounds `b`; `outline` gives its
-/// contour in the inner space `xf` maps to the spread (None: around the bounds).
+/// The exclusion of `wrap` around an object with spread-space bounds `b` and a stroke reaching
+/// `outset` (in the object's own units, so drawn `xf` times as far) outside them; `outline` gives
+/// its contour in the inner space `xf` maps to the spread (None: around the bounds).
 fn wrap_exclusion(
     wrap: &designcraft_doc::TextWrap,
     b: Option<Rect>,
+    outset: f64,
     outline: impl FnOnce() -> Option<Outline>,
     xf: Affine,
     inv: Affine,
@@ -1156,7 +1206,7 @@ fn wrap_exclusion(
     // A custom boundary already includes the offsets.
     if let Some(p) = &wrap.path {
         if matches!(wrap.mode, WrapMode::BoundingBox | WrapMode::Contour) {
-            return resolved_to_exclusion(resolve_custom_path(p, xf, wrap.mode), wrap.mode, side, inv);
+            return resolved_to_exclusion(resolve_custom_path(p, xf, wrap.mode), wrap.mode, side, inv, [0.0; 2]);
         }
         if wrap.mode == WrapMode::None {
             return Exclusion { rect: Rect::ZERO, mode: WrapMode::None, side, contour: None, after: None, anchor_baseline: None };
@@ -1179,16 +1229,25 @@ fn wrap_exclusion(
         return Exclusion { rect: Rect::ZERO, mode: WrapMode::None, side, contour: None, after: None, anchor_baseline: None };
     }
     let o = wrap.offsets;
-    let r = Rect::new(b.x0 - o[1], b.y0 - o[0], b.x1 + o[3], b.y1 + o[2]);
+    let reach = stroke_reach(outset, xf);
+    let r = Rect::new(b.x0 - o[1] - reach.0, b.y0 - o[0] - reach.1, b.x1 + o[3] + reach.0, b.y1 + o[2] + reach.1);
     if wrap.mode == WrapMode::Contour
         && let Some(src) = outline()
     {
-        return resolved_to_exclusion(resolve_contour(b, &src, xf, o), wrap.mode, side, inv);
+        // The offset is a round one on the spread; the stroke's reach goes on the contour per axis,
+        // in the frame's inner space, so a transform that scales one axis more keeps the text as far
+        // from the stroke on each side as the Bounding Box wrap does.
+        let reach = contour_reach(&src, reach);
+        let [ia, ib, ic, id, ..] = inv.as_coeffs();
+        let frame_reach = [ia.abs() * reach.0 + ic.abs() * reach.1, ib.abs() * reach.0 + id.abs() * reach.1];
+        return resolved_to_exclusion(resolve_contour(b, &src, xf, o, reach, 0.0), wrap.mode, side, inv, frame_reach);
     }
     fallback_box_exclusion(r, wrap.mode, side, inv, false)
 }
 
-fn resolved_to_exclusion(resolved: ResolvedContour, mode: WrapMode, side: WrapSide, inv: Affine) -> Exclusion {
+/// The exclusion `resolved` makes in the frame's inner space (`inv` from the spread); its contour
+/// is kept `reach` further away along x and along y.
+fn resolved_to_exclusion(resolved: ResolvedContour, mode: WrapMode, side: WrapSide, inv: Affine, reach: [f64; 2]) -> Exclusion {
     match resolved {
         ResolvedContour::Rings(spread_rings) => {
             let rings: Vec<Vec<Point>> = spread_rings
@@ -1215,7 +1274,8 @@ fn resolved_to_exclusion(resolved: ResolvedContour, mode: WrapMode, side: WrapSi
             if rings.is_empty() {
                 Exclusion { rect: Rect::ZERO, mode: WrapMode::None, side, contour: None, after: None, anchor_baseline: None }
             } else {
-                let contour = Contour { rings, clip: Vec::new(), graphic_clip: Vec::new(), graphic_clip_even_odd: false, offset: [0.0; 2] };
+                let offset = reach.map(finite_reach);
+                let contour = Contour { rings, clip: Vec::new(), graphic_clip: Vec::new(), graphic_clip_even_odd: false, offset };
                 let rect = contour.bounds();
                 let contour = matches!(mode, WrapMode::BoundingBox | WrapMode::Contour).then_some(contour);
                 Exclusion { rect, mode, side, contour, after: None, anchor_baseline: None }
@@ -2155,6 +2215,7 @@ struct NestedLineStyleInput<'a, 'b, 'font> {
     db: &'a ScopedFonts<'font>,
     doc: &'a Document,
     story: &'a Story,
+    plain_english: &'a OnceCell<bool>,
     range: Range<usize>,
     props: &'a designcraft_doc::ParaProps,
     para_chars: &'a designcraft_doc::CharProps,
@@ -2185,6 +2246,7 @@ fn apply_nested_line_styles(input: NestedLineStyleInput<'_, '_, '_>) {
         db,
         doc,
         story,
+        plain_english,
         range: prange,
         props: pp,
         para_chars: base_chars,
@@ -2234,7 +2296,14 @@ fn apply_nested_line_styles(input: NestedLineStyleInput<'_, '_, '_>) {
             };
             apply_desired_spacing(&mut gl, pp);
             mojikumi::apply(&mut gl, &doc.styles, &pp.mojikumi);
-            let mut hy = hyphenation_points(&story.text, &gl, pp, hyph_exceptions, &foreign_ranges(doc, story, prange.clone(), base_chars), korean);
+            let mut hy = hyphenation_points(
+                &story.text,
+                &gl,
+                pp,
+                hyph_exceptions,
+                &foreign_ranges(doc, story, prange.clone(), base_chars, plain_english),
+                korean,
+            );
             suppress_hyphens(&mut hy, &gl, suppressed_hyphens);
             let breaks = if pp.composer.single_line() || gl.iter().any(|g| g.ch == '\t') || gl.len() > 4000 {
                 let tab = |j: usize, x: f64, i: usize| {
@@ -3447,6 +3516,8 @@ struct ParagraphShapeInput<'a, 'font> {
     db: &'a ScopedFonts<'font>,
     doc: &'a Document,
     story: &'a Story,
+    /// [`runs_plain_english`] for the story, worked out by the first paragraph that asks.
+    plain_english: &'a OnceCell<bool>,
     opts: &'a ComposeOptions,
     range: Range<usize>,
     props: &'a mut designcraft_doc::ParaProps,
@@ -3493,6 +3564,7 @@ fn shape_paragraph(input: ParagraphShapeInput<'_, '_>) -> ShapedParagraph {
         db,
         doc,
         story,
+        plain_english,
         opts,
         range: prange,
         props: pp,
@@ -3575,6 +3647,7 @@ fn shape_paragraph(input: ParagraphShapeInput<'_, '_>) -> ShapedParagraph {
         db,
         doc,
         story,
+        plain_english,
         range: prange.clone(),
         props: pp,
         para_chars: base_chars,
@@ -3710,7 +3783,7 @@ fn shape_paragraph(input: ParagraphShapeInput<'_, '_>) -> ShapedParagraph {
     apply_desired_spacing(&mut glyphs, pp);
     mojikumi::apply(&mut glyphs, &doc.styles, &pp.mojikumi);
     let mut hyph_after =
-        hyphenation_points(&story.text, &glyphs, pp, hyph_exceptions, &foreign_ranges(doc, story, prange.clone(), base_chars), korean);
+        hyphenation_points(&story.text, &glyphs, pp, hyph_exceptions, &foreign_ranges(doc, story, prange.clone(), base_chars, plain_english), korean);
     suppress_hyphens(&mut hyph_after, &glyphs, suppressed_hyphens);
     let base_size = base_chars.size;
     let spacing = spacing_for(pp, base_size, story, cjk);
@@ -3980,6 +4053,7 @@ fn compose_run(
     let mut out = ComposedStory { story: story.id, rev: story.rev, text_len: story.text.len(), ..Default::default() };
     let mut styles_tab: Vec<RunStyle> = Vec::new();
     let mut missing_fonts: HashMap<String, bool> = HashMap::new();
+    let plain_english = OnceCell::new();
     let (cols, frame_text) = frame_columns_and_text(frames, story.direction);
     out.frames = frame_text;
     let mut cur = Cursor {
@@ -4188,6 +4262,7 @@ fn compose_run(
             db,
             doc,
             story,
+            plain_english: &plain_english,
             opts,
             range: prange.clone(),
             props: &mut pp,
@@ -4777,6 +4852,7 @@ fn spacing_for(pp: &ParaProps, base_size: f64, story: &Story, cjk: bool) -> Spac
     let (optical, optical_size) = optical_for(pp, story);
     Spacing {
         justify: pp.align.is_justified(),
+        justify_last: pp.align == Align::FullyJustified,
         word_min: pp.word_space_min,
         word_desired: pp.word_space_desired,
         word_max: pp.word_space_max,
@@ -4893,6 +4969,7 @@ fn apply_desired_spacing(glyphs: &mut [Glyph], pp: &ParaProps) {
             g.track *= gs;
             g.sx *= gs;
             g.dx *= gs;
+            g.track_hang *= gs;
         }
     }
 }
@@ -6332,27 +6409,33 @@ fn layout_line(
     let hl = first.map_or(0.0, |g| breaker::hang_left(g, sp));
     let optical_right = lastg.map_or(0.0, |g| breaker::hang_right(g, sp));
     let cjk_right = lastg.map_or(0.0, |g| g.cjk_hang);
+    let track_last = lastg.map_or(0.0, |g| g.track_hang);
     let regular_hang = pp.kinsoku_hang == designcraft_doc::cjk::KinsokuHang::Regular;
     let tab_measure = TabMeasure { x0, x1, tab_origin, hl, optical_right, cjk_right, regular_hang };
     let (leaders, last_tab) = layout_tabs(&mut line, pp, tab_measure);
+    // Justification adjusts only the text after the last tab (InDesign keeps tab stops aligned);
+    // a line whose last tab is a right, centre, character or right-indent tab is not justified.
+    let seg = last_tab.map_or(0, |(i, _)| i + 1);
+    let seg_justifies = last_tab.is_none_or(|(_, left)| left);
+    let align = page_alignment(pp.align, left_page);
+    let justify_this = align.is_justified() && (!last || align == Align::FullyJustified || forced_mid) && seg_justifies;
     // The measure grows by the hang of the edge glyphs.
     let (mut x0, mut measure) = (x0, measure);
-    if sp.optical || pp.kinsoku_hang != designcraft_doc::cjk::KinsokuHang::None {
+    // The tracking after the last glyph hangs only as far as the line would otherwise overflow
+    // (counting the room the left hang adds), so it decides whether the line fits and does not
+    // move aligned lines that already do. A justified line shrinks flush to the measure instead.
+    let overflow = (line.iter().map(|g| g.adv).sum::<f64>() - (measure + hl)).max(0.0);
+    let track_right = if justify_this { 0.0 } else { track_last.min(overflow) };
+    if sp.optical || pp.kinsoku_hang != designcraft_doc::cjk::KinsokuHang::None || track_right > 0.0 {
         let cjk_right = if regular_hang { cjk_right.min((line.iter().map(|g| g.adv).sum::<f64>() - measure).max(0.0)) } else { cjk_right };
-        let hr = optical_right.max(cjk_right);
+        let hr = optical_right.max(cjk_right).max(track_right);
         x0 -= hl;
         measure += hl + hr;
     }
     let natural: f64 = line.iter().map(|g| g.adv).sum();
     let mut extra = measure - natural;
-    // Justification adjusts only the text after the last tab (InDesign keeps tab stops aligned);
-    // a line whose last tab is a right, centre, character or right-indent tab is not justified.
-    let seg = last_tab.map_or(0, |(i, _)| i + 1);
-    let seg_justifies = last_tab.is_none_or(|(_, left)| left);
     // Spaces inside a jidori run keep the run's fitted width, as in the breaker.
     let spaces: Vec<usize> = line.iter().enumerate().skip(seg).filter(|(_, g)| g.is_justify_space() && !g.locked_advance).map(|(i, _)| i).collect();
-    let align = page_alignment(pp.align, left_page);
-    let justify_this = align.is_justified() && (!last || align == Align::FullyJustified || forced_mid) && seg_justifies;
     // How a line that isn't justified aligns: a justified paragraph's last line by its last-line
     // alignment. Justify All Lines has no last-line alignment of its own (its last line is
     // justified too), so a line it leaves unjustified starts at the right edge in a right-to-left
@@ -6905,7 +6988,7 @@ fn drop_cap_stroke_top(outline: &designcraft_geom::kurbo::BezPath) -> Option<f64
 /// also take the lines they reach beside it (see [`DropCap::lines`]). Tabs inside
 /// it advance to the stops of `tabs` (stops and the start-side indent; in right-to-left paragraphs
 /// both measured from the column's right edge). Spaces right after it join it at its size without
-/// widening it.
+/// widening it. A CJK drop cap, which has no cap height, is sized by its ink instead.
 #[allow(clippy::too_many_arguments)]
 fn split_drop_cap(
     db: &ScopedFonts<'_>,
@@ -6972,9 +7055,32 @@ fn split_drop_cap(
         Some(b) if b > 0.0 && own_size > 0.0 && (own_size / b).is_finite() => own_size / b,
         _ => 1.0,
     };
-    let k = if own > 0.0 { (drop + cap) / own * ratio } else { 1.0 };
+    // A CJK drop cap (Hangul, Han, kana) has no cap height: its ink runs above the cap line and
+    // below the baseline. It's sized by its ink instead, ink to ink as a Latin cap is (the body's
+    // capitals are inked from the cap line down to the baseline): from the ink top of the CJK text
+    // after it down to that text's ink depth below line `lines`' baseline, and raised (or, inked
+    // only above it, lowered) so its ink bottom sits there. The text's ink is measured on its
+    // first CJK characters (up to 16) and stands for every line: line `lines` isn't set until the
+    // cap's size is known, so a character deeper or shallower than the sample there doesn't move
+    // the cap (body text of one font and size is inked alike). Spaces and punctuation (CJK punctuation too)
+    // don't count, neither for whether it's CJK nor for its ink or the text's (a quote or a
+    // bracket may reach past it); a letter or a digit that isn't CJK (Latin, fullwidth Ａ or １
+    // too) makes it a mixed cap, sized by the cap height.
+    let cjk = dc.iter().any(|g| cjk_drop_cap_char(g.ch)) && dc.iter().all(|g| g.len == 0 || cjk_drop_cap_char(g.ch) || !g.ch.is_alphanumeric());
+    let (ink_top, ink_bottom) = if cjk { ink_extent(db, dc.iter().filter(|g| cjk_drop_cap_char(g.ch))) } else { (0.0, 0.0) };
+    let (body_top, body_bottom) =
+        if cjk { ink_extent(db, glyphs.iter().filter(|g| g.len > 0 && cjk_drop_cap_char(g.ch)).take(16)) } else { (0.0, 0.0) };
+    // A one-line drop cap isn't enlarged (see below), so it stays on its baseline. A flat cap
+    // (一, ー, 〜: ink under a third of an em tall) is a stroke, not a letter-sized shape: sized by
+    // its ink it would be blown up to fill the drop, so it keeps the cap height.
+    let tall = ink_top + ink_bottom > 0.0 && ink_top + ink_bottom >= own_size / 3.0;
+    // Text inked only below its baseline has a negative top, but it has ink to measure.
+    let by_ink = cjk && lines > 1 && tall && body_top + body_bottom > 0.0;
+    let (own, target) = if by_ink { (ink_top + ink_bottom, drop + body_top + body_bottom) } else { (own, drop + cap) };
+    let k = if own > 0.0 { target / own * ratio } else { 1.0 };
     let k = if lines == 1 { k.min(1.0) } else { k };
     let k = if k.is_finite() && k > 0.0 { k.min(1000.0) } else { 1.0 };
+    let raise = if by_ink { ink_bottom * k - body_bottom } else { 0.0 };
     for g in dc.iter_mut().chain(after.iter_mut()) {
         g.adv *= k;
         g.track *= k;
@@ -6989,6 +7095,9 @@ fn split_drop_cap(
         g.xh *= k;
         g.size *= k;
         g.space *= k;
+    }
+    for g in &mut dc {
+        g.dy -= raise;
     }
     // Its combining marks: glyphs with ink (not tabs or other controls) classed as marks by the
     // font, set without an advance, or, in a font that classes no glyphs (it may give marks an
@@ -7066,7 +7175,25 @@ fn split_drop_cap(
     // Measured before the spaces join: in a Hebrew run a space whose face has ה would set the height.
     let cap = tallest(&dc, hebrew).0;
     dc.append(&mut after);
+    // A CJK cap sized by its ink reaches its ink top above the baseline.
+    let cap = if by_ink { own * k - body_bottom } else { cap };
     Some(DropCap { glyphs: dc, end, lines, width, drop, lsb, cap, below })
+}
+
+/// How far `glyphs`' ink reaches above and below the baseline, in points (the highest top and the
+/// lowest bottom; glyphs without ink don't count). Both are signed: ink wholly above the baseline
+/// has a negative bottom. (0, 0) when none has ink.
+fn ink_extent<'g>(db: &ScopedFonts<'_>, glyphs: impl IntoIterator<Item = &'g Glyph>) -> (f64, f64) {
+    glyphs
+        .into_iter()
+        .filter_map(|g| {
+            let ink = designcraft_geom::Shape::bounding_box(&*db.outline(g.face.get(), g.gid));
+            // Outlines are y-down: y0 is the top, y1 the bottom.
+            let (t, b) = (-(g.dy + ink.y0 * g.sy), g.dy + ink.y1 * g.sy);
+            (ink.height() > 0.0 && t.is_finite() && b.is_finite()).then_some((t, b))
+        })
+        .reduce(|(top, bottom), (t, b)| (top.max(t), bottom.max(b)))
+        .unwrap_or((0.0, 0.0))
 }
 
 impl DropCap {
@@ -7207,17 +7334,31 @@ pub fn is_english(language: &str) -> bool {
     language.starts_with("English") || designcraft_doc::language_tag(language).is_some_and(|t| designcraft_doc::language_subtag(t) == "en")
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Stories [`runs_plain_english`] looked through on this thread.
+    static PLAIN_ENGLISH_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Whether no run of `story` has a character style or a language other than English. It looks
+/// at every run, so a composition asks it once (`compose_run` keeps the answer).
+fn runs_plain_english(story: &designcraft_doc::Story) -> bool {
+    #[cfg(test)]
+    PLAIN_ENGLISH_SCANS.with(|n| n.set(n.get() + 1));
+    story.runs().all(|(_, f)| f.over.language.as_deref().is_none_or(is_english) && f.style == designcraft_doc::story::NO_CHAR_STYLE)
+}
+
 /// Byte ranges of paragraph `prange` set in a language other than English, with the hyphenator
-/// for that language (None: not hyphenated).
+/// for that language (None: not hyphenated). `plain_english` holds [`runs_plain_english`] for the
+/// story once a paragraph has asked.
 fn foreign_ranges(
     doc: &Document,
     story: &designcraft_doc::Story,
     prange: Range<usize>,
     base: &designcraft_doc::CharProps,
+    plain_english: &OnceCell<bool>,
 ) -> Vec<(Range<usize>, Option<hyphen::Lang>)> {
-    if is_english(&base.language)
-        && story.runs().all(|(_, f)| f.over.language.as_deref().is_none_or(is_english) && f.style == designcraft_doc::story::NO_CHAR_STYLE)
-    {
+    if is_english(&base.language) && *plain_english.get_or_init(|| runs_plain_english(story)) {
         return vec![];
     }
     story
